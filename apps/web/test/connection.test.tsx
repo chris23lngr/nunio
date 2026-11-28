@@ -14,7 +14,7 @@ const testnotizen = {
     state: "connected",
     accountLabel: "Leas Lernnotizen",
     folders: [],
-    agentCount: 0,
+    agents: [],
   },
   tools: [
     {
@@ -57,7 +57,7 @@ const email = {
     state: "connected",
     accountLabel: "lea@uni-heidelberg.de",
     folders: ["INBOX"],
-    agentCount: 0,
+    agents: [],
   },
   tools: [
     {

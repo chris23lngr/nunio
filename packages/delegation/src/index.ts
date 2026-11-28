@@ -3,11 +3,13 @@
  */
 
 export {
+  type AgentConnectionTools,
   type AgentForm,
   type Agents,
   type AgentTrigger,
   checkTrigger,
   createAgents,
+  isAgentTool,
   type PausedBy,
   type Schedules,
 } from "./agents.js";

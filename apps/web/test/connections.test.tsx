@@ -144,7 +144,10 @@ const connectedEmail = {
     state: "connected",
     accountLabel: "j.schuhmacher@stud.uni-heidelberg.de",
     folders: ["INBOX", "Lehrstuhl"],
-    agentCount: 2,
+    agents: [
+      { id: "a-1", name: "Klausur Statistik" },
+      { id: "a-2", name: "Mails sortieren" },
+    ],
   },
 };
 
@@ -194,7 +197,7 @@ test("shows a connected Email under Verbunden with what it reads", async () => {
   ).toBeTruthy();
   expect(
     email.getByText(
-      "Lesen: Posteingang, Lehrstuhl · 2 Agents nutzen diese Verbindung",
+      "Lesen: Posteingang, Lehrstuhl · Genutzt von Klausur Statistik und Mails sortieren",
     ),
   ).toBeTruthy();
   expect(email.getByText("Verbunden")).toBeTruthy();

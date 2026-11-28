@@ -19,11 +19,11 @@ const Connection = z
     folders: z
       .array(z.string())
       .describe("Email: the folders nunio may read, by IMAP path."),
-    agentCount: z
-      .number()
-      .int()
-      .min(0)
-      .describe("How many of the student's Agents use a tool of it."),
+    agents: z
+      .array(z.object({ id: z.string(), name: z.string() }))
+      .describe(
+        "The student's Agents that have a tool of it on that nunio still offers to an Agent, by name.",
+      ),
   })
   .openapi("Connection");
 
@@ -217,7 +217,7 @@ const toConnection = (connection: ConnectionSummary) => ({
   state: connection.state,
   accountLabel: connection.accountLabel,
   folders: connection.folders,
-  agentCount: connection.agentCount,
+  agents: connection.agents,
 });
 
 /** Answers a refused mailbox test or connect; nothing was stored. */
