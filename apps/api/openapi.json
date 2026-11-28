@@ -5419,6 +5419,10 @@
                   ]
                 },
                 "description": "Each tool it called in the step, in the order it first did."
+              },
+              "needsReconnection": {
+                "type": "boolean",
+                "description": "The Connection was found to Need reconnection, by a read or because the step left its tools out: Neu verbinden nötig. Shown once per Run."
               }
             },
             "required": [
@@ -5426,7 +5430,8 @@
               "at",
               "step",
               "integration",
-              "tools"
+              "tools",
+              "needsReconnection"
             ]
           },
           {
@@ -5903,7 +5908,8 @@
               "disagreement",
               "approval_expired",
               "unconfirmed",
-              "run_approvals"
+              "run_approvals",
+              "reconnect"
             ]
           },
           "title": {
@@ -5958,6 +5964,21 @@
             ],
             "description": "The Agent Run whose open Approvals it is about, to open in the Agent's Activity; null for other kinds or once the Agent is deleted."
           },
+          "connection": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "integrationKey": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "integrationKey"
+            ],
+            "description": "reconnect: the Connection to sign in to again (‹Integration› neu verbinden), by its Integration; null for other kinds or once Disconnected. The title is the Integration's name."
+          },
           "raisedAt": {
             "type": "string",
             "format": "date-time"
@@ -5987,6 +6008,7 @@
           "action",
           "shortMinutes",
           "run",
+          "connection",
           "raisedAt",
           "state",
           "closedAt"
@@ -20014,7 +20036,7 @@
                           "enum": [
                             "imap"
                           ],
-                          "description": "The stored login no longer opens the mailbox: Neu anmelden."
+                          "description": "The mailbox refused the stored login: the Connection now Needs reconnection (Neu anmelden)."
                         }
                       },
                       "required": [
@@ -20037,7 +20059,7 @@
                       "required": [
                         "error"
                       ],
-                      "description": "server_refused: the stored host no longer resolves to public addresses. unknown_folder: a chosen folder the mailbox doesn't have."
+                      "description": "server_refused: the stored host no longer resolves to public addresses, or can't be reached right now. unknown_folder: a chosen folder the mailbox doesn't have."
                     }
                   ]
                 }
@@ -20169,7 +20191,7 @@
                           "enum": [
                             "imap"
                           ],
-                          "description": "The stored login no longer opens the mailbox: Neu anmelden."
+                          "description": "The mailbox refused the stored login: the Connection now Needs reconnection (Neu anmelden)."
                         }
                       },
                       "required": [
@@ -20192,8 +20214,246 @@
                       "required": [
                         "error"
                       ],
-                      "description": "server_refused: the stored host no longer resolves to public addresses. unknown_folder: a chosen folder the mailbox doesn't have."
+                      "description": "server_refused: the stored host no longer resolves to public addresses, or can't be reached right now. unknown_folder: a chosen folder the mailbox doesn't have."
                     }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/me/connections/email/reconnect": {
+      "post": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  },
+                  "servers": {
+                    "type": "object",
+                    "properties": {
+                      "imap": {
+                        "type": "object",
+                        "properties": {
+                          "host": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 253
+                          },
+                          "port": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 65535
+                          }
+                        },
+                        "required": [
+                          "host",
+                          "port"
+                        ]
+                      },
+                      "smtp": {
+                        "type": "object",
+                        "properties": {
+                          "host": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 253
+                          },
+                          "port": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 65535
+                          }
+                        },
+                        "required": [
+                          "host",
+                          "port"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "imap",
+                      "smtp"
+                    ],
+                    "description": "New hosts and ports; by default the stored ones."
+                  }
+                },
+                "required": [
+                  "password"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Recorded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Pilot access is not active (not_entitled) or deletion is pending (deletion_pending).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Email isn't offered (not_offered), or the student has no Email Connection (gone).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Nothing was stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error": {
+                          "type": "string",
+                          "enum": [
+                            "login_failed"
+                          ]
+                        },
+                        "step": {
+                          "type": "string",
+                          "enum": [
+                            "imap",
+                            "smtp"
+                          ],
+                          "description": "The step that failed: Lesen (IMAP) or Senden (SMTP)."
+                        }
+                      },
+                      "required": [
+                        "error",
+                        "step"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error": {
+                          "type": "string",
+                          "enum": [
+                            "port_refused",
+                            "server_refused",
+                            "servers_required",
+                            "unsupported",
+                            "unknown_folder"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "error"
+                      ],
+                      "description": "port_refused: TLS only on 993 or 143 (IMAP) and 465 or 587 (SMTP). server_refused: a host that doesn't resolve to public addresses. servers_required: an unknown domain without servers. unsupported: Microsoft 365 mail. unknown_folder: a chosen folder the mailbox doesn't have."
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "More than 10 mailbox logins in 15 minutes (too_many_attempts); nothing was tried.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
                   ]
                 }
               }
@@ -20941,6 +21201,115 @@
         }
       }
     },
+    "/api/me/connections/{integrationKey}/oauth/reconnect": {
+      "post": {
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            },
+            "required": true,
+            "name": "integrationKey",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Reconnect: the same flow as connecting, on the student's existing Connection; the browser goes to the vendor next.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "authorizationUrl": {
+                      "type": "string",
+                      "description": "The vendor's sign-in page, asking for every scope."
+                    }
+                  },
+                  "required": [
+                    "authorizationUrl"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Pilot access is not active (not_entitled) or deletion is pending (deletion_pending).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not an offered OAuth Integration (not_offered), or the student has no Connection to it (gone).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "issuer_refused or authorization_failed, as when connecting. Nothing was stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/me/connections/{integrationKey}/oauth/callback": {
       "get": {
         "parameters": [
@@ -20989,7 +21358,7 @@
         ],
         "responses": {
           "302": {
-            "description": "Back to Einstellungen › Verbindungen: with the Connection made, or with `connect` naming the Integration and `error` the reason (cancelled, expired, already_connected or failed), nothing stored."
+            "description": "Back to Einstellungen › Verbindungen: with the Connection made, or with `connect` naming the Integration and `error` the reason (cancelled, expired, already_connected or failed), nothing stored. A Reconnect goes back to the Connection's page, with `error` (cancelled, account_mismatch, gone or failed) when it didn't work."
           }
         }
       }

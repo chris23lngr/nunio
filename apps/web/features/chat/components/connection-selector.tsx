@@ -15,9 +15,16 @@ import { Blocks, ChevronRight } from "lucide-react";
 import Link from "next/link";
 
 /** A Connection the student can switch on for a Chat, by its Integration. */
-export type ConnectionOption = { key: string; name: string };
+export type ConnectionOption = {
+  key: string;
+  name: string;
+  state: "connected" | "needs_reconnection";
+};
 
-/** The composer's "Verbindungen" chip: one switch per Connection, so a Chat reads only what the student switches on. */
+/**
+ * The composer's "Verbindungen" chip: one switch per Connection, so a Chat reads only what the student switches on. A
+ * Connection that Needs reconnection shows "Neu verbinden nötig" with "Anmelden" instead, and stays selected.
+ */
 export function ConnectionSelector({
   connections,
   selected,
@@ -74,16 +81,37 @@ export function ConnectionSelector({
               Noch keine Verbindungen.
             </p>
           )}
-          {connections.map((connection) => (
-            <DropdownMenuSwitchItem
-              key={connection.key}
-              checked={selected.includes(connection.key)}
-              onCheckedChange={() => onToggle(connection.key)}
-              closeOnClick={false}
-            >
-              <span className="min-w-0 truncate">{connection.name}</span>
-            </DropdownMenuSwitchItem>
-          ))}
+          {connections.map((connection) =>
+            connection.state === "needs_reconnection" ? (
+              <DropdownMenuItem
+                key={connection.key}
+                render={
+                  <Link
+                    href={`/settings/connections/${encodeURIComponent(connection.key)}`}
+                  />
+                }
+              >
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate">{connection.name}</span>
+                  <span className="text-xs text-warning-800">
+                    Neu verbinden nötig
+                  </span>
+                </span>
+                <span className="shrink-0 text-sm font-medium text-primary-600">
+                  Anmelden
+                </span>
+              </DropdownMenuItem>
+            ) : (
+              <DropdownMenuSwitchItem
+                key={connection.key}
+                checked={selected.includes(connection.key)}
+                onCheckedChange={() => onToggle(connection.key)}
+                closeOnClick={false}
+              >
+                <span className="min-w-0 truncate">{connection.name}</span>
+              </DropdownMenuSwitchItem>
+            ),
+          )}
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
         <DropdownMenuGroup>

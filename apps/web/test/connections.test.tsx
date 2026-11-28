@@ -208,6 +208,108 @@ test("shows a connected Email under Verbunden with what it reads", async () => {
   expect(available.queryByText("E-Mail")).toBeNull();
 });
 
+test("shows a Connection that Needs reconnection with its badge and Neu anmelden, which signs in at the vendor again", async () => {
+  const vendor = "https://mcp.nunio.test/authorize?client_id=x&state=r";
+  let reconnected = 0;
+  api.route("GET", "/api/me/integrations", () =>
+    Response.json({
+      integrations: [
+        {
+          ...testnotizen,
+          connection: {
+            state: "needs_reconnection",
+            accountLabel: "Leas Notizen",
+            folders: [],
+            agents: [],
+          },
+        },
+      ],
+    }),
+  );
+  api.route("POST", "/api/me/connections/testnotizen/oauth/reconnect", () => {
+    reconnected++;
+    return Response.json({ authorizationUrl: vendor });
+  });
+  const user = userEvent.setup();
+  renderConnections();
+
+  const connected = within(
+    await screen.findByRole("region", { name: "Verbunden" }),
+  );
+  const row = within(connected.getAllByRole("listitem")[0]!);
+  expect(row.getByText("Neu verbinden nötig")).toBeTruthy();
+  expect(row.queryByRole("link", { name: "Verwalten" })).toBeNull();
+
+  await user.click(row.getByRole("button", { name: "Neu anmelden" }));
+
+  await vi.waitFor(() => expect(leaveTo).toHaveBeenCalledWith(vendor));
+  expect(reconnected).toBe(1);
+});
+
+test("reconnects Email with the password again, and names the step that failed", async () => {
+  const bodies: unknown[] = [];
+  let state = "needs_reconnection";
+  api.route("GET", "/api/me/integrations", () =>
+    Response.json({
+      integrations: [
+        {
+          ...connectedEmail,
+          connection: { ...connectedEmail.connection, state },
+        },
+      ],
+    }),
+  );
+  api.route("POST", "/api/me/connections/email/reconnect", async (request) => {
+    bodies.push(await request.json());
+    if (bodies.length === 1)
+      return Response.json(
+        { error: "login_failed", step: "imap" },
+        { status: 422 },
+      );
+    state = "connected";
+    return Response.json({ status: "ok" });
+  });
+  const user = userEvent.setup();
+  renderConnections();
+
+  const connected = within(
+    await screen.findByRole("region", { name: "Verbunden" }),
+  );
+  await user.click(
+    within(connected.getAllByRole("listitem")[0]!).getByRole("button", {
+      name: "Neu anmelden",
+    }),
+  );
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(
+    dialog.getByText(
+      "j.schuhmacher@stud.uni-heidelberg.de · Deine Ordner, Freigaben und Agent-Einstellungen bleiben.",
+    ),
+  ).toBeTruthy();
+  await user.type(dialog.getByLabelText("Passwort"), "falsch");
+  await user.click(dialog.getByRole("button", { name: "Anmelden" }));
+
+  expect(
+    await dialog.findByRole("alert", { name: "Anmeldung fehlgeschlagen" }),
+  ).toBeTruthy();
+
+  await user.clear(dialog.getByLabelText("Passwort"));
+  await user.type(dialog.getByLabelText("Passwort"), "richtig");
+  await user.click(dialog.getByRole("button", { name: "Anmelden" }));
+
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(bodies).toEqual([{ password: "falsch" }, { password: "richtig" }]);
+  // Connected again, with its folders and Agents as they were.
+  const row = within(connected.getAllByRole("listitem")[0]!);
+  expect(await row.findByRole("link", { name: "Verwalten" })).toBeTruthy();
+  expect(row.getByText("Verbunden")).toBeTruthy();
+  expect(
+    row.getByText(
+      "Lesen: Posteingang, Lehrstuhl · Genutzt von Klausur Statistik und Mails sortieren",
+    ),
+  ).toBeTruthy();
+});
+
 test("connects Email: recognises the university, tests reading and sending, then saves the chosen folders", async () => {
   let connected = false;
   const requests: Record<string, unknown> = {};

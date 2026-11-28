@@ -197,7 +197,7 @@ const FolderRefused = json(
       step: z
         .literal("imap")
         .describe(
-          "The stored login no longer opens the mailbox: Neu anmelden.",
+          "The mailbox refused the stored login: the Connection now Needs reconnection (Neu anmelden).",
         ),
     }),
     z
@@ -205,8 +205,8 @@ const FolderRefused = json(
         error: z.enum(["port_refused", "server_refused", "unknown_folder"]),
       })
       .describe(
-        "server_refused: the stored host no longer resolves to public addresses. unknown_folder: a chosen folder " +
-          "the mailbox doesn't have.",
+        "server_refused: the stored host no longer resolves to public addresses, or can't be reached right now. " +
+          "unknown_folder: a chosen folder the mailbox doesn't have.",
       ),
   ]),
   "Nothing was stored.",
@@ -433,6 +433,44 @@ export function registerIntegrationRoutes(routes: OpenAPIHono<AppBindings>) {
   routes.openapi(
     createRoute({
       method: "post",
+      path: "/api/me/connections/email/reconnect",
+      request: body(
+        z.object({
+          password: z.string().min(1).max(1024),
+          servers: z
+            .object({ imap: MailServer, smtp: MailServer })
+            .optional()
+            .describe("New hosts and ports; by default the stored ones."),
+        }),
+      ),
+      responses: {
+        200: Done,
+        400: json(ErrorBody, "Not valid."),
+        401: errors[401],
+        ...beforeLoginOutcomes,
+        404: json(
+          ErrorBody,
+          "Email isn't offered (not_offered), or the student has no Email Connection (gone).",
+        ),
+        422: LoginFailed,
+      },
+    }),
+    async (c) => {
+      const p = await student(c);
+      if (!p) return c.json({ error: "unauthorized" }, 401);
+      const result = await c
+        .get("connections")
+        .reconnectEmail(p, c.req.valid("json"));
+      if (result.ok) return c.json({ status: "ok" as const }, 200);
+      if (result.reason === "gone")
+        return c.json({ error: result.reason }, 404);
+      return refused(c, result);
+    },
+  );
+
+  routes.openapi(
+    createRoute({
+      method: "post",
       path: "/api/me/connections/email/discover",
       request: body(z.object({ address: z.email() })),
       responses: {
@@ -609,6 +647,62 @@ export function registerOAuthRoutes(routes: OpenAPIHono<AppBindings>) {
 
   routes.openapi(
     createRoute({
+      method: "post",
+      path: "/api/me/connections/{integrationKey}/oauth/reconnect",
+      request: { params: IntegrationKey },
+      responses: {
+        200: json(
+          z.object({
+            authorizationUrl: z
+              .string()
+              .describe("The vendor's sign-in page, asking for every scope."),
+          }),
+          "Reconnect: the same flow as connecting, on the student's existing Connection; the browser goes to the vendor next.",
+        ),
+        401: errors[401],
+        403: json(
+          ErrorBody,
+          "Pilot access is not active (not_entitled) or deletion is pending (deletion_pending).",
+        ),
+        404: json(
+          ErrorBody,
+          "Not an offered OAuth Integration (not_offered), or the student has no Connection to it (gone).",
+        ),
+        422: json(
+          ErrorBody,
+          "issuer_refused or authorization_failed, as when connecting. Nothing was stored.",
+        ),
+      },
+    }),
+    async (c) => {
+      c.header("cache-control", "no-store");
+      const actor = await c.get("auth").authenticate(c.req.raw);
+      if (!actor) return c.json({ error: "unauthorized" }, 401);
+      const result = await c
+        .get("connections")
+        .startOAuth(
+          principal.fromSession(actor),
+          actor.sessionId,
+          c.req.valid("param").integrationKey,
+          { reconnect: true },
+        );
+      if (result.ok)
+        return c.json({ authorizationUrl: result.authorizationUrl }, 200);
+      switch (result.reason) {
+        case "not_offered":
+        case "gone":
+          return c.json({ error: result.reason }, 404);
+        case "not_entitled":
+        case "deletion_pending":
+          return c.json({ error: result.reason }, 403);
+        default:
+          return c.json({ error: result.reason }, 422);
+      }
+    },
+  );
+
+  routes.openapi(
+    createRoute({
       method: "get",
       path: "/api/me/connections/{integrationKey}/oauth/callback",
       request: {
@@ -625,7 +719,9 @@ export function registerOAuthRoutes(routes: OpenAPIHono<AppBindings>) {
         302: {
           description:
             "Back to Einstellungen › Verbindungen: with the Connection made, or with `connect` naming the " +
-            "Integration and `error` the reason (cancelled, expired, already_connected or failed), nothing stored.",
+            "Integration and `error` the reason (cancelled, expired, already_connected or failed), nothing stored. " +
+            "A Reconnect goes back to the Connection's page, with `error` (cancelled, account_mismatch, gone or " +
+            "failed) when it didn't work.",
         },
       },
     }),
@@ -643,8 +739,11 @@ export function registerOAuthRoutes(routes: OpenAPIHono<AppBindings>) {
               integrationKey,
               c.req.valid("query"),
             )
-        : ({ ok: false, reason: "expired" } as const);
-      if (!result.ok) {
+        : ({ ok: false, reason: "expired", reconnect: false } as const);
+      if (result.reconnect) {
+        back.pathname = `/settings/connections/${encodeURIComponent(integrationKey)}`;
+        if (!result.ok) back.searchParams.set("error", result.reason);
+      } else if (!result.ok) {
         back.searchParams.set("connect", integrationKey);
         back.searchParams.set("error", result.reason);
       }
