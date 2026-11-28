@@ -77,3 +77,17 @@ export async function raiseForEndedRun(
       at,
     );
 }
+
+/** Raises the Intervention for a Connection that has just come to Need reconnection; safe to repeat. */
+export async function raiseForReconnection(
+  tx: Transaction,
+  { connectionId, studentId }: { connectionId: string; studentId: string },
+  at: Date,
+) {
+  await raise(
+    tx,
+    studentId,
+    [{ kind: "reconnect", subject: { kind: "connection", id: connectionId } }],
+    at,
+  );
+}

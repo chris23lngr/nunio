@@ -137,6 +137,11 @@ describe("causesOf", () => {
       },
       cause: { kind: "unconfirmed", subject: { kind: "action", id: "a2" } },
     },
+    {
+      holds: "a Connection that Needs reconnection",
+      state: { ...none, connectionsNeedingReconnection: ["c1"] },
+      cause: { kind: "reconnect", subject: { kind: "connection", id: "c1" } },
+    },
   ] satisfies { holds: string; state: State; cause: Cause }[])(
     "finds $holds",
     ({ state, cause }) => {
@@ -188,6 +193,10 @@ describe("cause keys", () => {
     [
       "unconfirmed:a2",
       { kind: "unconfirmed", subject: { kind: "action", id: "a2" } },
+    ],
+    [
+      "reconnect:c1",
+      { kind: "reconnect", subject: { kind: "connection", id: "c1" } },
     ],
   ] satisfies [string, Cause][])("stores and reads back %s", (key, cause) => {
     expect(keyOf(cause)).toBe(key);

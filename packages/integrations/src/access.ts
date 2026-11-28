@@ -9,6 +9,7 @@ import type { PrismaClient } from "@nunio/db";
 import type { Principal, Transaction } from "@nunio/delegation";
 import { withOwner } from "@nunio/delegation";
 import type { ConnectionCredentialKeys } from "@nunio/keys";
+import { raiseForReconnection } from "@nunio/outreach";
 import { expiryOf } from "./oauth.js";
 import { publicFetch } from "./public-fetch.js";
 
@@ -75,22 +76,23 @@ const REFRESH_TIMEOUT_MS = 10_000;
 const REFRESH_TRANSACTION_MS = 3 * REFRESH_TIMEOUT_MS;
 
 /**
- * Sets a Connected Connection to Needs reconnection with its cause and since when; one already there keeps its first
- * cause. Grants, folders, Agent tool settings and Chat selections stay.
+ * Sets a Connected Connection to Needs reconnection with its cause and since when, and raises its one Inbox
+ * Intervention "‹Integration› neu verbinden"; one already there keeps its first cause. Grants, folders, Agent tool
+ * settings and Chat selections stay.
  */
 export async function setNeedsReconnection(
   tx: Transaction,
+  studentId: string,
   connectionId: string,
   cause: ReconnectionCause,
 ): Promise<void> {
-  await tx.connection.updateMany({
+  const at = new Date();
+  const { count } = await tx.connection.updateMany({
     where: { id: connectionId, state: "connected" },
-    data: {
-      state: "needs_reconnection",
-      stateCause: cause,
-      stateSince: new Date(),
-    },
+    data: { state: "needs_reconnection", stateCause: cause, stateSince: at },
   });
+  if (count === 1)
+    await raiseForReconnection(tx, { connectionId, studentId }, at);
 }
 
 /** Whether a stored expiry has passed. */
@@ -238,7 +240,7 @@ export function connectionAccess(
     const outcome = await withOwner(
       db,
       p,
-      async (tx) => {
+      async (tx, studentId) => {
         const server = await load(tx);
         const [row] = await tx.$queryRaw<
           { keyVersion: string; ciphertext: string }[]
@@ -254,7 +256,12 @@ export function connectionAccess(
         if (!credential.refreshToken) {
           // Proactively, the stored token is tried as it is; after a 401 nothing else would help.
           if (stale === null) return { ok: true, server: current } as const;
-          await setNeedsReconnection(tx, connectionId, "unauthorized");
+          await setNeedsReconnection(
+            tx,
+            studentId,
+            connectionId,
+            "unauthorized",
+          );
           return { ok: false } as const;
         }
         const granted = await refreshGrant(
@@ -262,7 +269,12 @@ export function connectionAccess(
           fakes,
         );
         if (!granted.ok) {
-          await setNeedsReconnection(tx, connectionId, "invalid_grant");
+          await setNeedsReconnection(
+            tx,
+            studentId,
+            connectionId,
+            "invalid_grant",
+          );
           return { ok: false } as const;
         }
         const { tokens } = granted;
@@ -310,8 +322,8 @@ export function connectionAccess(
     },
     refreshed: (stale) => refresh(stale.accessToken),
     async refused(cause) {
-      await withOwner(db, p, (tx) =>
-        setNeedsReconnection(tx, connectionId, cause),
+      await withOwner(db, p, (tx, studentId) =>
+        setNeedsReconnection(tx, studentId, connectionId, cause),
       );
     },
   };

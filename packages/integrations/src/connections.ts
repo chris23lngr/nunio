@@ -3,6 +3,7 @@ import type { PrismaClient } from "@nunio/db";
 import type { Principal, Transaction } from "@nunio/delegation";
 import { accessRefusal, isAgentTool, withOwner } from "@nunio/delegation";
 import type { ConnectionCredentialKeys, SourceKeys } from "@nunio/keys";
+import { setNeedsReconnection } from "./access.js";
 import type { CatalogIntegration, ToolClass } from "./catalog.js";
 import { isGrantable } from "./catalog.js";
 import type { MailboxCheck, MailboxLogin } from "./email/mailbox.js";
@@ -133,6 +134,12 @@ type AlreadyConnected = { ok: false; reason: "already_connected" };
 
 export type EmailCheck = MailboxCheck | Refusal;
 
+/** Reconnecting Email: tested again as at connect, then Connected with every setting kept. */
+export type EmailReconnect =
+  | { ok: true }
+  | Exclude<EmailCheck, { ok: true }>
+  | Gone;
+
 export type EmailConnect =
   | { ok: true; connection: ConnectionSummary }
   | Exclude<EmailCheck, { ok: true }>
@@ -153,8 +160,8 @@ const isUniqueViolation = (error: unknown) =>
   (error as { code?: string } | null)?.code === "P2002";
 
 /**
- * Connections (#261): connecting Email and OAuth Integrations, reading one with its tools, setting a tool's mode and
- * Email's folders; reconnecting and disconnecting come with later slices. Credentials are sealed under the "connection
+ * Connections (#261): connecting and reconnecting Email and OAuth Integrations, reading one with its tools, setting a
+ * tool's mode and Email's folders; disconnecting comes with a later slice. Credentials are sealed under the "connection
  * credentials" master key, and each Connection gets a content key wrapped like a Source key.
  */
 export function createConnections({
@@ -253,7 +260,7 @@ export function createConnections({
     });
   }
 
-  /** The student's Email Connection's IMAP login, from its sealed credentials and stored servers; null without one. */
+  /** The student's Email Connection's login, from its sealed credentials and stored servers; null without one. */
   async function storedMailboxLogin(p: Principal) {
     const row = await withOwner(db, p, (tx) =>
       tx.connection.findFirst({
@@ -268,23 +275,54 @@ export function createConnections({
         ciphertext: row.credential.ciphertext,
       }),
     ) as { username: string; password: string };
-    const { imap } = row.servers as unknown as { imap: MailServer };
-    return { connectionId: row.id, username, password, imap };
+    const servers = row.servers as unknown as {
+      imap: MailServer;
+      smtp: MailServer;
+    };
+    return {
+      connectionId: row.id,
+      address: row.accountLabel,
+      username,
+      password,
+      imap: servers.imap,
+      servers,
+    };
+  }
+
+  /**
+   * Lists the folders with the stored login. A login the mailbox refuses sets Needs reconnection: only the student
+   * signing in again fixes it.
+   */
+  async function foldersWithStoredLogin(
+    p: Principal,
+    login: {
+      connectionId: string;
+      username: string;
+      password: string;
+      imap: MailServer;
+    },
+  ) {
+    const listing = await listMailboxFolders(login, { fakes, lookup });
+    if (!listing.ok && listing.reason === "login_failed")
+      await withOwner(db, p, (tx, studentId) =>
+        setNeedsReconnection(tx, studentId, login.connectionId, "login_failed"),
+      );
+    return listing;
   }
 
   /** Lists the folders of the student's mailbox with its stored login, for the folder chips. */
   async function mailboxFolders(p: Principal): Promise<FolderListing> {
     const login = await storedMailboxLogin(p);
     if (!login) return { ok: false, reason: "gone" };
-    return listMailboxFolders(login, { fakes, lookup });
+    return foldersWithStoredLogin(p, login);
   }
 
   return {
     /** nunio's Client ID Metadata Document, served publicly at its client id. */
     clientMetadataDocument: oauth.clientMetadataDocument,
-    /** Starts connecting an OAuth Integration: returns the vendor's sign-in URL, or why not. */
+    /** Starts connecting, or reconnecting, an OAuth Integration: returns the vendor's sign-in URL, or why not. */
     startOAuth: oauth.start,
-    /** The vendor's redirect back: creates the Connection, or stores nothing and says why. */
+    /** The vendor's redirect back: creates or reconnects the Connection, or stores nothing and says why. */
     finishOAuth: oauth.finish,
 
     /** The student's Connections, by Integration. */
@@ -399,7 +437,7 @@ export function createConnections({
     > {
       const login = await storedMailboxLogin(p);
       if (!login) return { ok: false, reason: "gone" };
-      const listing = await listMailboxFolders(login, { fakes, lookup });
+      const listing = await foldersWithStoredLogin(p, login);
       if (!listing.ok) return listing;
       const listed = new Set(listing.folders.map((folder) => folder.path));
       if (!folders.every((folder) => listed.has(folder)))
@@ -417,6 +455,61 @@ export function createConnections({
     /** The university and servers nunio recognises from an address, or "unknown" for the manual form. */
     discoverEmail(address: string) {
       return discoverMailbox(address, { fakes });
+    },
+
+    /**
+     * Reconnects Email with a new password, or new hosts, for the same address and login: tested again as at connect,
+     * then Connected, keeping the Connection with its content key, Grants, folders and every Agent and Chat setting.
+     * On any failure it stores nothing.
+     */
+    async reconnectEmail(
+      p: Principal,
+      login: {
+        password: string;
+        servers?: { imap: MailServer; smtp: MailServer };
+      },
+    ): Promise<EmailReconnect> {
+      const stored = await storedMailboxLogin(p);
+      if (!stored) return { ok: false, reason: "gone" };
+      const mailbox = await beforeLogin(
+        p,
+        {
+          address: stored.address,
+          username: stored.username,
+          password: login.password,
+          servers: login.servers ?? stored.servers,
+        },
+        { connecting: false },
+      );
+      if ("ok" in mailbox) return mailbox;
+      const check = await checkMailbox(mailbox, { fakes, lookup });
+      if (!check.ok) return check;
+      const sealed = credentials.seal(
+        stored.connectionId,
+        JSON.stringify({
+          username: mailbox.username,
+          password: mailbox.password,
+        }),
+      );
+      const reconnected = await withOwner(db, p, async (tx) => {
+        const { count } = await tx.connection.updateMany({
+          // The mailbox it tested: never a Connection made since, after a Disconnect.
+          where: { id: stored.connectionId, integrationKey: EMAIL },
+          data: {
+            state: "connected",
+            stateCause: null,
+            stateSince: new Date(),
+            servers: { imap: { ...mailbox.imap }, smtp: { ...mailbox.smtp } },
+          },
+        });
+        if (count !== 1) return false;
+        await tx.connectionCredential.update({
+          where: { connectionId: stored.connectionId },
+          data: { keyVersion: sealed.version, ciphertext: sealed.ciphertext },
+        });
+        return true;
+      });
+      return reconnected ? { ok: true } : { ok: false, reason: "gone" };
     },
 
     /** Tests reading (IMAP) and sending (SMTP) without sending, and lists the folders; stores nothing. */

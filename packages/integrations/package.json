@@ -37,6 +37,7 @@
     "@nunio/db": "workspace:*",
     "@nunio/delegation": "workspace:*",
     "@nunio/keys": "workspace:*",
+    "@nunio/outreach": "workspace:*",
     "imapflow": "2.12.2",
     "nodemailer": "10.6.1",
     "undici": "7.30.1"

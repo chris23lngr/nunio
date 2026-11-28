@@ -1,6 +1,8 @@
 /**
  * Integrations, Connections, and Destination executors.
  */
+
+export type { ReconnectionCause } from "./access.js";
 export { createActionArgs } from "./action-args.js";
 export {
   type Catalog,
@@ -19,6 +21,7 @@ export {
   type EmailCheck,
   type EmailConnect,
   type EmailLogin,
+  type EmailReconnect,
   type FolderListing,
   type ToolMode,
 } from "./connections.js";
@@ -44,6 +47,7 @@ export { definitionHash, type ToolDefinition } from "./pin.js";
 export {
   createIntegrationReads,
   type IntegrationReads,
+  NEEDS_RECONNECTION_TEXT,
   READ_TIMEOUT_MS,
   type ReadResult,
   type ReadSession,

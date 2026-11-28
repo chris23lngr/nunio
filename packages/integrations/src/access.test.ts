@@ -84,6 +84,7 @@ async function connection(expiresAt: string | null) {
   const p = principal.fromSession({ studentId });
   return {
     connectionId,
+    studentId,
     credential,
     /** A fresh access, as a Chat turn in the API or a Run step in the worker opens one. */
     access: () =>
@@ -185,7 +186,7 @@ describe("a Connection's access to its MCP server", () => {
     await expect(c.access().server()).rejects.toThrow();
   });
 
-  it("sets Needs reconnection with the cause the service gave, keeping the first cause", async () => {
+  it("sets Needs reconnection with the cause the service gave, keeping the first cause, and raises one Intervention", async () => {
     const c = await connection(later());
 
     await c.access().refused("insufficient_scope");
@@ -195,5 +196,17 @@ describe("a Connection's access to its MCP server", () => {
       state: "needs_reconnection",
       stateCause: "insufficient_scope",
     });
+    expect(
+      await admin.intervention.findMany({
+        where: { studentId: c.studentId },
+        select: { kind: true, dedupeKey: true, causeEndedAt: true },
+      }),
+    ).toEqual([
+      {
+        kind: "reconnect",
+        dedupeKey: `reconnect:${c.connectionId}`,
+        causeEndedAt: null,
+      },
+    ]);
   });
 });
