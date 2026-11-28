@@ -20,6 +20,7 @@ import type { PrismaClient } from "@nunio/db";
 import type { Principal } from "@nunio/delegation";
 import { accessRefusal, withOwner } from "@nunio/delegation";
 import type { ConnectionCredentialKeys, SourceKeys } from "@nunio/keys";
+import type { OAuthCredential } from "./access.js";
 import { isPublic } from "./email/servers.js";
 import { publicFetch } from "./public-fetch.js";
 
@@ -35,6 +36,8 @@ export type OAuthStart =
   | { ok: false; reason: "not_offered" }
   | { ok: false; reason: "not_entitled" | "deletion_pending" }
   | { ok: false; reason: "already_connected" }
+  /** Reconnect: the student has no Connection to it (any more). */
+  | { ok: false; reason: "gone" }
   /** The server named an authorization server whose issuer isn't allowlisted on the Integration row. */
   | { ok: false; reason: "issuer_refused" }
   /** Discovery or registration failed; nothing was stored. */
@@ -47,10 +50,18 @@ export type OAuthFailure =
   /** An expired or unknown state, or one another session started. */
   | "expired"
   | "already_connected"
+  /** Reconnect: the student signed in to another account than the Connection's. */
+  | "account_mismatch"
+  /** Reconnect: the Connection was Disconnected meanwhile. */
+  | "gone"
   /** The vendor answered with an error, a wrong `iss`, or refused the code. */
   | "failed";
 
-export type OAuthFinish = { ok: true } | { ok: false; reason: OAuthFailure };
+/** How the callback went, and whether it was a Reconnect, whose page the student goes back to. */
+export type OAuthFinish = { reconnect: boolean } & (
+  | { ok: true }
+  | { ok: false; reason: OAuthFailure }
+);
 
 /** What the vendor's redirect back to nunio carries. */
 export interface OAuthCallback {
@@ -69,6 +80,8 @@ interface PendingFlow {
   resource: string;
   /** The authorization server advertised RFC 9207, so its response must carry `iss`. */
   issRequired: boolean;
+  /** Reconnect: the Connection the flow signs in to again. */
+  reconnect?: string;
 }
 
 /** What nunio observed of the responses `auth()` fetched. */
@@ -120,6 +133,12 @@ function coversMcpUrl(resource: string, mcpUrl: string): boolean {
     (mcp.pathname.replace(/\/+$/, "") === path ||
       mcp.pathname.startsWith(`${path}/`))
   );
+}
+
+/** The vendor's id for the account a token response signed in to, such as Notion's `workspace_id`. */
+function accountIdOf(response: Record<string, unknown> | undefined) {
+  const id = response?.workspace_id;
+  return typeof id === "string" && id ? id : null;
 }
 
 /** When the access token expires, or null when the vendor named no lifetime nunio can turn into a date. */
@@ -255,8 +274,15 @@ export function createOAuthConnect({
     });
   }
 
-  /** The checks before nunio contacts the vendor or creates the Connection, in one transaction. */
-  function beforeConnect(p: Principal, integrationKey: string) {
+  /**
+   * The checks before nunio contacts the vendor or creates the Connection, in one transaction. Connecting needs no
+   * Connection to the Integration yet; Reconnect needs one, the same one the flow started on if it names it.
+   */
+  function beforeConnect(
+    p: Principal,
+    integrationKey: string,
+    reconnect: boolean | string = false,
+  ) {
     return withOwner(db, p, async (tx, studentId) => {
       const integration = await tx.integration.findFirst({
         where: { key: integrationKey, status: "offered", kind: "mcp" },
@@ -265,10 +291,20 @@ export function createOAuthConnect({
         return { ok: false, reason: "not_offered" } as const;
       const refusal = await accessRefusal(tx, studentId);
       if (refusal) return { ok: false, reason: refusal } as const;
-      if (await tx.connection.findFirst({ where: { integrationKey } }))
+      const connection = await tx.connection.findFirst({
+        where: { integrationKey },
+      });
+      if (!reconnect && connection)
         return { ok: false, reason: "already_connected" } as const;
+      if (
+        reconnect &&
+        (!connection ||
+          (typeof reconnect === "string" && connection.id !== reconnect))
+      )
+        return { ok: false, reason: "gone" } as const;
       return {
         ok: true,
+        connection,
         integration: {
           key: integration.key,
           name: integration.name,
@@ -319,10 +355,11 @@ export function createOAuthConnect({
       p: Principal,
       sessionId: string,
       integrationKey: string,
+      { reconnect = false }: { reconnect?: boolean } = {},
     ): Promise<OAuthStart> {
-      const checked = await beforeConnect(p, integrationKey);
+      const checked = await beforeConnect(p, integrationKey, reconnect);
       if (!checked.ok) return checked;
-      const { integration } = checked;
+      const { integration, connection } = checked;
       if (
         integration.registration !== "cimd" &&
         integration.registration !== "dcr"
@@ -430,6 +467,7 @@ export function createOAuthConnect({
         issRequired:
           observed.metadata?.authorization_response_iss_parameter_supported ===
           true,
+        ...(reconnect && connection && { reconnect: connection.id }),
       };
       const sealed = credentials.seal(
         `oauth-flow:${id}`,
@@ -466,7 +504,8 @@ export function createOAuthConnect({
       integrationKey: string,
       callback: OAuthCallback,
     ): Promise<OAuthFinish> {
-      if (!callback.state) return { ok: false, reason: "expired" };
+      if (!callback.state)
+        return { ok: false, reason: "expired", reconnect: false };
       const id = sha256(callback.state);
       // Taken once: a second callback with the same state finds nothing.
       const flow = await withOwner(db, p, async (tx) => {
@@ -477,29 +516,38 @@ export function createOAuthConnect({
         return count === 1 ? row : null;
       });
       if (!flow || flow.expiresAt <= new Date())
-        return { ok: false, reason: "expired" };
-      if (callback.error)
-        return {
-          ok: false,
-          reason: callback.error === "access_denied" ? "cancelled" : "failed",
-        };
+        return { ok: false, reason: "expired", reconnect: false };
       const pending: PendingFlow = JSON.parse(
         credentials.open(`oauth-flow:${id}`, {
           version: flow.keyVersion,
           ciphertext: flow.ciphertext,
         }),
       );
+      const reconnect = pending.reconnect !== undefined;
+      const failed = (reason: OAuthFailure): OAuthFinish => ({
+        ok: false,
+        reason,
+        reconnect,
+      });
+      if (callback.error)
+        return failed(
+          callback.error === "access_denied" ? "cancelled" : "failed",
+        );
       if (!callback.code || (pending.issRequired && !callback.iss))
-        return { ok: false, reason: "failed" };
+        return failed("failed");
 
-      const checked = await beforeConnect(p, integrationKey);
+      const checked = await beforeConnect(
+        p,
+        integrationKey,
+        pending.reconnect ?? false,
+      );
       if (!checked.ok)
-        return {
-          ok: false,
-          reason:
-            checked.reason === "already_connected" ? checked.reason : "failed",
-        };
-      const { integration } = checked;
+        return failed(
+          checked.reason === "already_connected" || checked.reason === "gone"
+            ? checked.reason
+            : "failed",
+        );
+      const { integration, connection } = checked;
 
       const observed: Observed = { discovering: false };
       let tokens: OAuthTokens | undefined;
@@ -549,30 +597,61 @@ export function createOAuthConnect({
           integrationKey,
           error: error instanceof Error ? error.name : "unknown",
         });
-        return { ok: false, reason: "failed" };
+        return failed("failed");
       }
-      if (!tokens) return { ok: false, reason: "failed" };
+      if (!tokens) return failed("failed");
 
       const workspace = observed.tokenResponse?.workspace_name;
       const accountLabel =
         typeof workspace === "string" && workspace.trim()
           ? workspace.trim().slice(0, 200)
           : integration.name;
+      const accountId = accountIdOf(observed.tokenResponse);
+      const sealedFor = (connectionId: string) =>
+        credentials.seal(
+          connectionId,
+          JSON.stringify({
+            accessToken: tokens!.access_token,
+            refreshToken: tokens!.refresh_token ?? null,
+            expiresAt: expiryOf(tokens!.expires_in),
+            scopes:
+              tokens!.scope?.split(" ").filter(Boolean) ?? integration.scopes,
+            tokenType: tokens!.token_type,
+            server: pending.server,
+            client: pending.client,
+            resource: pending.resource,
+          } satisfies OAuthCredential),
+        );
+
+      if (connection) {
+        // Reconnect keeps the Connection, its content key, Grants and settings, but only for the same account: the
+        // content sealed under its key and the Grants it holds are that account's.
+        if (connection.accountId !== null && connection.accountId !== accountId)
+          return failed("account_mismatch");
+        const sealed = sealedFor(connection.id);
+        const reconnected = await withOwner(db, p, async (tx) => {
+          const { count } = await tx.connection.updateMany({
+            where: { id: connection.id, integrationKey },
+            data: {
+              state: "connected",
+              stateCause: null,
+              stateSince: new Date(),
+              accountLabel,
+            },
+          });
+          if (count !== 1) return false;
+          await tx.connectionCredential.update({
+            where: { connectionId: connection.id },
+            data: { keyVersion: sealed.version, ciphertext: sealed.ciphertext },
+          });
+          return true;
+        });
+        return reconnected ? { ok: true, reconnect } : failed("gone");
+      }
+
       const connectionId = randomUUID();
       const { wrapped } = keys.generateConnectionKey(connectionId);
-      const sealed = credentials.seal(
-        connectionId,
-        JSON.stringify({
-          accessToken: tokens.access_token,
-          refreshToken: tokens.refresh_token ?? null,
-          expiresAt: expiryOf(tokens.expires_in),
-          scopes:
-            tokens.scope?.split(" ").filter(Boolean) ?? integration.scopes,
-          tokenType: tokens.token_type,
-          server: pending.server,
-          client: pending.client,
-        }),
-      );
+      const sealed = sealedFor(connectionId);
       try {
         await withOwner(db, p, async (tx, studentId) => {
           await tx.connection.create({
@@ -581,6 +660,7 @@ export function createOAuthConnect({
               studentId,
               integrationKey: integration.key,
               accountLabel,
+              accountId,
               keyVersion: wrapped.version,
               keyCiphertext: wrapped.ciphertext,
             },
@@ -595,11 +675,10 @@ export function createOAuthConnect({
           });
         });
       } catch (error) {
-        if (isUniqueViolation(error))
-          return { ok: false, reason: "already_connected" };
+        if (isUniqueViolation(error)) return failed("already_connected");
         throw error;
       }
-      return { ok: true };
+      return { ok: true, reconnect };
     },
   };
 }
