@@ -374,16 +374,20 @@ async function withActions(
               record && asked?.status === "awaiting_approval"
                 ? await c.get("delegation").intentOf(p, record)
                 : null;
+            const opened =
+              intent?.kind === "integration.call" ? intent.arguments : null;
             return {
               ...shown,
               input: {},
               action: asked
                 ? {
                     ...asked,
-                    arguments:
-                      intent?.kind === "integration.call"
-                        ? intent.arguments
-                        : null,
+                    // Arguments that can't be opened leave nothing to approve: the gate just refused it.
+                    status:
+                      asked.status === "awaiting_approval" && !opened
+                        ? ("refused" as const)
+                        : asked.status,
+                    arguments: opened,
                   }
                 : null,
             };
@@ -458,7 +462,10 @@ function integrationOutcomeOf(
     return `The student approved ${write}, but nunio did not perform it (${record.refusal ?? "refused"}). Nothing was sent.`;
   if (record.status === "failed")
     return `The student approved ${write}, but it failed (${outcome?.status === "failed" ? outcome.detail : "failed"}).${answer}`;
-  return `The student approved ${write}, but nunio could not confirm that it took effect. Ask the student to check in ${part.integration.name}; nunio will not try it again.`;
+  if (record.status === "unconfirmed")
+    return `The student approved ${write}, but nunio could not confirm that it took effect. Ask the student to check in ${part.integration.name}; nunio will not try it again.`;
+  // Not performed yet, or still being performed: nunio performs it later, so the student must not do it themselves.
+  return `The student approved ${write}, and nunio is still performing it. Tell the student it is not done yet, and not to do it themselves, or it would happen twice.`;
 }
 
 /** The student's decision on one proposal's card; approving sends the fingerprint the card showed (ADR-0010). */
