@@ -28,6 +28,28 @@ describe("causesOf", () => {
     ).toEqual([]);
   });
 
+  it("holds no Inbox cause for a Chat's Integration write, which its own card resolves (#298)", () => {
+    expect(
+      causesOf({
+        ...none,
+        actions: [
+          {
+            id: "a1",
+            kind: "integration.call",
+            status: "refused",
+            refusal: "approval_expired",
+          },
+          {
+            id: "a2",
+            kind: "integration.call",
+            status: "unconfirmed",
+            refusal: null,
+          },
+        ],
+      }),
+    ).toEqual([]);
+  });
+
   it("holds no Disagreement in an Archived Course, since nunio no longer acts for it", () => {
     expect(
       causesOf({
