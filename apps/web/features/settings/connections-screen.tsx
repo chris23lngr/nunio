@@ -135,9 +135,11 @@ function readsLine(connection: NonNullable<Integration["connection"]>) {
   const parts = [];
   if (connection.folders.length > 0)
     parts.push(foldersLine(connection.folders));
-  if (connection.agentCount === 1) parts.push("1 Agent nutzt diese Verbindung");
-  else if (connection.agentCount > 1)
-    parts.push(`${connection.agentCount} Agents nutzen diese Verbindung`);
+  const names = connection.agents.map((agent) => agent.name);
+  if (names.length > 0)
+    parts.push(
+      `Genutzt von ${names.length > 1 ? `${names.slice(0, -1).join(", ")} und ${names.at(-1)}` : names[0]}`,
+    );
   return parts.join(" · ");
 }
 

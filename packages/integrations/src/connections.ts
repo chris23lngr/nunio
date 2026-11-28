@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PrismaClient } from "@nunio/db";
 import type { Principal, Transaction } from "@nunio/delegation";
-import { accessRefusal, withOwner } from "@nunio/delegation";
+import { accessRefusal, isAgentTool, withOwner } from "@nunio/delegation";
 import type { ConnectionCredentialKeys, SourceKeys } from "@nunio/keys";
 import type { CatalogIntegration, ToolClass } from "./catalog.js";
 import { isGrantable } from "./catalog.js";
@@ -20,8 +20,8 @@ export interface ConnectionSummary {
   accountLabel: string;
   /** Email: the folders nunio may read. */
   folders: string[];
-  /** How many of the student's Agents use a tool of it. */
-  agentCount: number;
+  /** The student's Agents that have a tool of it on that nunio still offers to an Agent, by name. */
+  agents: { id: string; name: string }[];
 }
 
 /**
@@ -62,16 +62,35 @@ function toSummary(row: {
   state: string;
   accountLabel: string;
   folders: string[];
+  agentTools: { toolName: string; agent: { id: string; name: string } }[];
+  integration: { tools: { name: string; class: string; chatOnly: boolean }[] };
 }): ConnectionSummary {
+  // Ending an Agent deletes its rows; a tool on that nunio no longer offers to an Agent doesn't count.
+  const offered = new Set(
+    row.integration.tools.filter(isAgentTool).map((tool) => tool.name),
+  );
+  const agents = new Map(
+    row.agentTools
+      .filter((tool) => offered.has(tool.toolName))
+      .map(({ agent }) => [agent.id, agent] as const),
+  );
   return {
     integrationKey: row.integrationKey,
     state: row.state as ConnectionSummary["state"],
     accountLabel: row.accountLabel,
     folders: row.folders,
-    // No Agent can use a Connection's tools yet.
-    agentCount: 0,
+    agents: [...agents.values()].sort((a, b) =>
+      a.name.localeCompare(b.name, "de"),
+    ),
   };
 }
+
+/** The Agents' tools a summary names the Agents by. */
+const agentTools = {
+  agentTools: {
+    select: { toolName: true, agent: { select: { id: true, name: true } } },
+  },
+};
 
 /** What a tool's mode is, given whether the Connection holds a Grant for it. */
 function modeOf(
@@ -270,7 +289,18 @@ export function createConnections({
 
     /** The student's Connections, by Integration. */
     async list(p: Principal): Promise<ConnectionSummary[]> {
-      const rows = await withOwner(db, p, (tx) => tx.connection.findMany());
+      const rows = await withOwner(db, p, (tx) =>
+        tx.connection.findMany({
+          include: {
+            ...agentTools,
+            integration: {
+              select: {
+                tools: { select: { name: true, class: true, chatOnly: true } },
+              },
+            },
+          },
+        }),
+      );
       return rows.map(toSummary);
     },
 
@@ -287,6 +317,7 @@ export function createConnections({
               include: { tools: { orderBy: { name: "asc" } } },
             },
             grants: { select: { toolName: true } },
+            ...agentTools,
           },
         }),
       );
@@ -459,7 +490,7 @@ export function createConnections({
           state: "connected",
           accountLabel: login.address,
           folders,
-          agentCount: 0,
+          agents: [],
         },
       };
     },
