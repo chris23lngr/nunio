@@ -54,6 +54,7 @@ export function EditCapabilitiesSheet({
   error,
   selected,
   connections,
+  connectionsError,
   selectedTools,
   onSave,
   onClose,
@@ -65,6 +66,8 @@ export function EditCapabilitiesSheet({
   selected: AgentCapability[];
   /** The student's Connections with the tools an Agent can have. */
   connections: AgentConnection[];
+  /** Why the Connections couldn't be loaded, if they couldn't. */
+  connectionsError?: string;
   /** The Connection tools that are on. */
   selectedTools: AgentConnectionTools[];
   onSave: (
@@ -84,6 +87,7 @@ export function EditCapabilitiesSheet({
             error={error}
             selected={selected}
             connections={connections}
+            connectionsError={connectionsError}
             selectedTools={selectedTools}
             onSave={onSave}
             onClose={onClose}
@@ -100,6 +104,7 @@ function CapabilityChoice({
   error,
   selected,
   connections,
+  connectionsError,
   selectedTools,
   onSave,
   onClose,
@@ -109,6 +114,7 @@ function CapabilityChoice({
   error?: string;
   selected: AgentCapability[];
   connections: AgentConnection[];
+  connectionsError?: string;
   selectedTools: AgentConnectionTools[];
   onSave: (
     capabilities: AgentCapability[],
@@ -167,6 +173,11 @@ function CapabilityChoice({
         {error && (
           <p role="alert" className="text-sm text-destructive-600">
             {error}
+          </p>
+        )}
+        {connectionsError && (
+          <p role="alert" className="text-sm text-destructive-600">
+            {connectionsError}
           </p>
         )}
         {!!offered.length &&

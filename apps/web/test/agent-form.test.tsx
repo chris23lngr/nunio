@@ -2104,3 +2104,63 @@ test("a saved Agent's Connection tools show checked in the drawer, and turning t
   expect(await screen.findByText("Gespeichert")).toBeTruthy();
   expect(saved.map((body) => body.connections)).toEqual([[]]);
 });
+
+test("'Fähigkeiten verwalten' shows every Connection as a section, one with no tool for an Agent too, and the search hides those without a match", async () => {
+  api.route("GET", "/api/me/agents/connections", () =>
+    Response.json([
+      ...connectionSet,
+      {
+        integrationKey: "kalender",
+        name: "Kalender",
+        logo: "/integrations/kalender.svg",
+        state: "connected",
+        tools: [],
+      },
+    ]),
+  );
+  api.route("GET", "/api/me/agents/courses", () => Response.json(offered));
+  renderScreen(<AgentFormScreen apiOrigin={api.origin} agent={null} />);
+
+  await userEvent.click(
+    screen.getByRole("button", { name: "Fähigkeit hinzufügen" }),
+  );
+  const sheet = await screen.findByRole("dialog", {
+    name: "Fähigkeiten verwalten",
+  });
+  await within(sheet).findByRole("button", { name: "Kalender" });
+  expect(
+    within(sheet).getByText("Hier kann ein Agent nichts nutzen."),
+  ).toBeTruthy();
+  expect(
+    within(sheet).getAllByRole("link", { name: "Verbindung öffnen" }),
+  ).toHaveLength(3);
+
+  await userEvent.type(
+    within(sheet).getByRole("searchbox", { name: "Fähigkeiten durchsuchen" }),
+    "Notizen",
+  );
+  expect(within(sheet).queryByRole("button", { name: "Kalender" })).toBeNull();
+  expect(within(sheet).queryByRole("button", { name: "E-Mail" })).toBeNull();
+  expect(
+    within(sheet).getByRole("button", { name: "Testnotizen" }),
+  ).toBeTruthy();
+});
+
+test("'Fähigkeiten verwalten' says so when the student's Connections can't be loaded", async () => {
+  api.route("GET", "/api/me/agents/connections", () =>
+    Response.json({ error: "unavailable" }, { status: 503 }),
+  );
+  api.route("GET", "/api/me/agents/courses", () => Response.json(offered));
+  renderScreen(<AgentFormScreen apiOrigin={api.origin} agent={null} />);
+
+  await userEvent.click(
+    screen.getByRole("button", { name: "Fähigkeit hinzufügen" }),
+  );
+  const sheet = await screen.findByRole("dialog", {
+    name: "Fähigkeiten verwalten",
+  });
+
+  expect((await within(sheet).findByRole("alert")).textContent).toBe(
+    "Deine Verbindungen konnten nicht geladen werden.",
+  );
+});

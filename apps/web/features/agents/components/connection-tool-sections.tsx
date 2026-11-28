@@ -34,7 +34,8 @@ function ModeLine({ tool }: { tool: AgentConnection["tools"][number] }) {
 
 /**
  * The drawer's Connection sections (ADR-0001 "Grants on a Connection's tools"): every Connection the student has is a
- * collapsible section with one checkbox per tool an Agent can have, all off at first. A write tool's mode is shown,
+ * collapsible section with one checkbox per tool an Agent can have, all off at first; while searching, only those
+ * with a matching tool show. A write tool's mode is shown,
  * never set, here; "Verbindung öffnen" leads to the Connection's page, where it is set.
  */
 export function ConnectionToolSections({
@@ -69,7 +70,10 @@ export function ConnectionToolSections({
     ]);
   };
   return connections
-    .filter((connection) => connection.tools.some((t) => matches(t.label)))
+    .filter(
+      (connection) =>
+        !query.trim() || connection.tools.some((t) => matches(t.label)),
+    )
     .map((connection) => (
       <Collapsible
         key={connection.integrationKey}
@@ -104,7 +108,12 @@ export function ConnectionToolSections({
           </Link>
         </div>
         <CollapsibleContent>
-          <ul className="flex flex-col gap-6 pt-4 pl-6">
+          {!connection.tools.length && (
+            <p className="pt-4 pl-6 text-sm text-base-500">
+              Hier kann ein Agent nichts nutzen.
+            </p>
+          )}
+          <ul className="flex flex-col gap-6 pt-4 pl-6 empty:hidden">
             {connection.tools
               .filter((tool) => matches(tool.label))
               .map((tool) => {

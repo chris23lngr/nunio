@@ -1231,6 +1231,7 @@ export function AgentFormScreen({
         error={capabilitySet.error?.message}
         selected={draft.capabilities}
         connections={connectionSet.data ?? []}
+        connectionsError={connectionSet.error?.message}
         selectedTools={draft.connections}
         onSave={(capabilities, connections) => {
           change({ capabilities, connections });
