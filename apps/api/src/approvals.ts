@@ -220,7 +220,9 @@ export async function approvalsOf(
     await c.get("delegation").history(p, { status: "awaiting_approval", ...q })
   ).filter(
     (a) =>
-      a.approval && a.approval.expiresAt > now && a.kind !== "integration.call",
+      a.approval &&
+      a.approval.expiresAt > now &&
+      (a.kind !== "integration.call" || !!a.runId),
   );
   if (!asking.length) return [];
   const plan = await c.get("plan").view(p);

@@ -112,7 +112,7 @@ export function registerHomeRoutes(routes: OpenAPIHono<AppBindings>) {
             (a) =>
               a.approval &&
               a.approval.expiresAt > now &&
-              a.kind !== "integration.call",
+              (a.kind !== "integration.call" || !!a.runId),
           )
           .map((a) => ({
             kind: "approval" as const,

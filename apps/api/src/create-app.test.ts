@@ -42,6 +42,7 @@ import {
   createAgents,
   createDelegation,
   createModelCatalog,
+  DelegationUnavailable,
   principal,
   withOwner,
 } from "@nunio/delegation";
@@ -14391,6 +14392,122 @@ describe("a Chat reading through its Connections (#291)", () => {
         where: { actionId: card.action!.id },
       });
       expect(JSON.stringify(events)).not.toContain("angelegt");
+    });
+
+    it("says nunio is still performing an approved write it could not perform yet, never that it won't try again", async () => {
+      const before = callsTo("notes.create_page");
+      const { headers, chatId, card } = await askedToWrite("lea-write-pending");
+      // The gate can't take the write now, as while another request is dispatching it; reconcile performs it later.
+      const busy = createApp({
+        ...appDeps,
+        delegation: {
+          ...delegation,
+          perform: async () => {
+            throw new DelegationUnavailable("Action is being dispatched");
+          },
+        },
+      });
+      prompts.length = 0;
+
+      await sseChunks(
+        await busy.request(
+          `${apiOrigin}/api/me/chats/${chatId}/messages/stream`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              decisions: [
+                {
+                  approvalId: card.approvalId,
+                  decision: "approve",
+                  fingerprint: card.action!.fingerprint,
+                },
+              ],
+            }),
+          },
+        ),
+      );
+
+      expect(callsTo("notes.create_page")).toBe(before);
+      const action = await admin.action.findUniqueOrThrow({
+        where: { id: card.action!.id },
+        include: { approval: true },
+      });
+      expect(action.status).toBe("awaiting_approval");
+      expect(action.approval?.decision).toBe("approved");
+      const [told] = toolResults(prompts[0]);
+      expect(told).toContain("still performing it");
+      expect(told).not.toContain("will not try");
+    });
+
+    it("shows a write whose arguments can no longer be opened as refused, never as a card to approve", async () => {
+      const { headers, chatId, card } = await askedToWrite(
+        "lea-write-unopenable",
+      );
+      // As once its Connection's key is gone: the gate can't open the arguments, and refuses the Action.
+      const opened = createApp({
+        ...appDeps,
+        delegation: { ...delegation, intentOf: async () => null },
+      });
+
+      const chat = (await (
+        await opened.request(`${apiOrigin}/api/me/chats/${chatId}`, { headers })
+      ).json()) as {
+        messages: { parts: { type: string; action?: unknown }[] }[];
+      };
+
+      const shown = chat.messages
+        .flatMap((message) => message.parts)
+        .find((part) => part.type === "tool-integrationCall");
+      expect(shown?.action).toMatchObject({
+        id: card.action!.id,
+        status: "refused",
+        arguments: null,
+      });
+    });
+
+    it("lists a Run's Integration Approval among the student's Approvals and the Run's, and keeps a Chat's on its card", async () => {
+      const run = await askedForApproval("lea-run-write");
+      const connectionId = await connectTestnotizen(run.cookie);
+      const { definitionHash } = await admin.integrationTool.findUniqueOrThrow({
+        where: {
+          integrationKey_name: {
+            integrationKey: "testnotizen",
+            name: "notes.create_page",
+          },
+        },
+      });
+      const fromRun = await delegation.perform(principal.fromRun(run.runId), {
+        key: `${run.runId}:2:1`,
+        intent: {
+          kind: "integration.call",
+          integrationKey: "testnotizen",
+          connectionId,
+          toolName: "notes.create_page",
+          pinHash: definitionHash,
+          arguments: page,
+        },
+      });
+      expect(fromRun.status).toBe("awaiting_approval");
+      const chat = await askedToWrite("lea-chat-write-listed");
+      const listed = async (cookie: string, path: string) =>
+        (await (
+          await app.request(`${apiOrigin}${path}`, { headers: { cookie } })
+        ).json()) as unknown;
+      const ids = (approvals: unknown) =>
+        (approvals as { actionId: string }[]).map((a) => a.actionId);
+
+      expect(ids(await listed(run.cookie, "/api/me/approvals"))).toContain(
+        fromRun.actionId,
+      );
+      const detail = (await listed(
+        run.cookie,
+        `/api/me/agents/${run.agentId}/runs/${run.runId}`,
+      )) as { approvals: unknown };
+      expect(ids(detail.approvals)).toContain(fromRun.actionId);
+      expect(ids(await listed(chat.cookie, "/api/me/approvals"))).not.toContain(
+        chat.card.action!.id,
+      );
     });
 
     it("declines a write: nothing reaches the service", async () => {
