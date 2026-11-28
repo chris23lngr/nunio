@@ -12,7 +12,7 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import type { PlanProposal } from "../api/chat-queries";
+import type { IntegrationProposal, PlanProposal } from "../api/chat-queries";
 import type { Shown } from "../proposal-wording";
 import { quoted, shortSpan } from "../proposal-wording";
 
@@ -26,7 +26,7 @@ const tones: Record<Tone, { icon: string; label: string }> = {
   warning: { icon: "text-warning-600", label: "text-warning-700" },
 };
 
-const done: Record<Shown["kind"], string> = {
+const doneAs: Record<Shown["kind"], string> = {
   "studyBlock.create": "Angelegt",
   "studyBlock.move": "Verschoben",
   "studyBlock.remove": "Entfernt",
@@ -34,10 +34,11 @@ const done: Record<Shown["kind"], string> = {
   "task.reopen": "Wieder geöffnet",
 };
 
-/** Where a decided or waiting proposal stands: its icon, its word, and how loud it is. */
+/** Where a decided or waiting proposal stands: its icon, its word, and how loud it is; `done` is its word once done. */
 function standing(
-  action: Action,
+  action: Pick<Action, "status" | "decision">,
   sending: boolean,
+  done: string,
 ): {
   icon: ReactNode;
   label: string;
@@ -52,7 +53,7 @@ function standing(
   if (action.status === "done")
     return {
       icon: <CircleCheck />,
-      label: done[action.shown.kind],
+      label: done,
       tone: "done",
     };
   if (action.decision === "denied")
@@ -162,10 +163,37 @@ export function ProposalOutcome({
   const { title, meta } = subject(saved.action.shown);
   return (
     <Row
-      {...standing(saved.action, sending)}
+      {...standing(saved.action, sending, doneAs[saved.action.shown.kind])}
       title={title}
       // Failed is what the student reports of an Action nunio could not confirm.
       meta={saved.action.status === "failed" ? "Laut dir nicht passiert" : meta}
+    />
+  );
+}
+
+/** Where a write through a Connection that an answer asked stands, in the answer itself: its label and Integration. */
+export function IntegrationWriteOutcome({
+  saved,
+  sending = false,
+}: {
+  saved: IntegrationProposal;
+  /** The student's decisions on its answer's proposals are being sent. */
+  sending?: boolean;
+}) {
+  if (!saved.action)
+    return (
+      <Row
+        icon={<CircleAlert />}
+        tone="neutral"
+        title="Diese Freigabe konnte nicht gestellt werden"
+        meta="Frag nunio einfach noch einmal"
+      />
+    );
+  return (
+    <Row
+      {...standing(saved.action, sending, "Erledigt")}
+      title={saved.tool.label}
+      meta={saved.integration.name}
     />
   );
 }
