@@ -103,12 +103,19 @@ export type AgentForm = {
 /** The tools of one of the student's Connections that an Agent may use, by the Integration's key and tool names. */
 export type AgentConnectionTools = { integrationKey: string; tools: string[] };
 
+/** The classes of tool an Agent may have on: a read or a write, never a blocked one. */
+const agentToolClasses = ["read", "write", "write_always_asked"];
+
 /**
- * A tool an Agent may have on: one nunio classified for reading or writing, never a blocked one or one offered only
- * in a Chat, such as handing in by email (ADR-0001 "Grants on a Connection's tools").
+ * Whether an Agent may have a tool on: one nunio classified for reading or writing, never a blocked one or one offered
+ * only in a Chat, such as handing in by email (ADR-0001 "Grants on a Connection's tools").
  */
+export const isAgentTool = (tool: { class: string; chatOnly: boolean }) =>
+  agentToolClasses.includes(tool.class) && !tool.chatOnly;
+
+/** `isAgentTool` as a query on the catalog's tools. */
 const agentToolWhere = {
-  class: { in: ["read", "write", "write_always_asked"] },
+  class: { in: agentToolClasses },
   chatOnly: false,
 };
 

@@ -12324,7 +12324,7 @@ describe("connecting Email", () => {
         state: "connected",
         accountLabel: lea.address,
         folders: ["INBOX", "Lehrstuhl"],
-        agentCount: 0,
+        agents: [],
       },
     });
     expect(JSON.stringify(body)).not.toContain(password);
@@ -12343,7 +12343,7 @@ describe("connecting Email", () => {
         state: "connected",
         accountLabel: lea.address,
         folders: ["INBOX", "Lehrstuhl"],
-        agentCount: 0,
+        agents: [],
       },
     });
     expect(JSON.stringify(listedBody)).not.toContain(password);
@@ -13015,7 +13015,7 @@ describe("connecting an OAuth Integration", () => {
         state: "connected",
         accountLabel: workspace,
         folders: [],
-        agentCount: 0,
+        agents: [],
       },
       tools: [
         { label: "Seite anlegen", class: "write" },
@@ -13511,7 +13511,7 @@ describe("the Connection's page", () => {
         state: "connected",
         accountLabel: "Leas Lernnotizen",
         folders: [],
-        agentCount: 0,
+        agents: [],
       },
       tools: [
         {
@@ -14381,12 +14381,12 @@ describe("an Agent's Connection tools (#300)", () => {
           connections: unknown;
         }
       ).connections;
-    const agentCount = async () =>
+    const agentsOf = async () =>
       (
         (await (
           await s.call("GET", "/api/me/connections/testnotizen")
-        ).json()) as { connection: { agentCount: number } }
-      ).connection.agentCount;
+        ).json()) as { connection: { agents: unknown } }
+      ).connection.agents;
 
     expect(await shown()).toEqual([
       {
@@ -14394,7 +14394,7 @@ describe("an Agent's Connection tools (#300)", () => {
         tools: ["notes.create_page", "notes.search"],
       },
     ]);
-    expect(await agentCount()).toBe(1);
+    expect(await agentsOf()).toEqual([{ id, name: "Notizen-Agent" }]);
 
     // Left out, they stay; an empty list turns every tool off.
     expect((await s.call("PUT", `/api/me/agents/${id}`, s.form())).status).toBe(
@@ -14405,7 +14405,67 @@ describe("an Agent's Connection tools (#300)", () => {
       (await s.call("PUT", `/api/me/agents/${id}`, s.form([]))).status,
     ).toBe(200);
     expect(await shown()).toEqual([]);
-    expect(await agentCount()).toBe(0);
+    expect(await agentsOf()).toEqual([]);
+  });
+
+  it("names on the Verbunden row each Agent that has a tool of the Connection on that nunio still offers, by name", async () => {
+    const s = await withConnections("agent-connections-named", ["testnotizen"]);
+    const create = async (name: string, tools: string[]) => {
+      const created = await s.call("POST", "/api/me/agents", {
+        ...s.form([{ integrationKey: "testnotizen", tools }]),
+        name,
+      });
+      expect(created.status).toBe(201);
+      return ((await created.json()) as { id: string }).id;
+    };
+    const zettel = await create("Zettel-Agent", ["notes.search"]);
+    const notizen = await create("Notizen-Agent", [
+      "notes.read",
+      "notes.share",
+    ]);
+    // Its only tool is one nunio no longer offers to an Agent, so it uses the Connection no more.
+    await create("Teil-Agent", ["notes.share"]);
+    await admin.integrationTool.update({
+      where: {
+        integrationKey_name: {
+          integrationKey: "testnotizen",
+          name: "notes.share",
+        },
+      },
+      data: { class: "blocked" },
+    });
+    try {
+      const named = [
+        { id: notizen, name: "Notizen-Agent" },
+        { id: zettel, name: "Zettel-Agent" },
+      ];
+      const page = (await (
+        await s.call("GET", "/api/me/connections/testnotizen")
+      ).json()) as { connection: { agents: unknown } };
+      expect(page.connection.agents).toEqual(named);
+      const { integrations: listed } = (await (
+        await s.call("GET", "/api/me/integrations")
+      ).json()) as {
+        integrations: {
+          key: string;
+          connection: { agents: unknown } | null;
+        }[];
+      };
+      expect(
+        listed.find((integration) => integration.key === "testnotizen")!
+          .connection!.agents,
+      ).toEqual(named);
+    } finally {
+      await admin.integrationTool.update({
+        where: {
+          integrationKey_name: {
+            integrationKey: "testnotizen",
+            name: "notes.share",
+          },
+        },
+        data: { class: "write_always_asked" },
+      });
+    }
   });
 
   it("refuses a Chat-only or unknown tool or a Connection listed twice as invalid, and a Connection the student lacks as stale", async () => {
@@ -14458,8 +14518,8 @@ describe("an Agent's Connection tools (#300)", () => {
       (
         (await (
           await s.call("GET", "/api/me/connections/testnotizen")
-        ).json()) as { connection: { agentCount: number } }
-      ).connection.agentCount,
-    ).toBe(0);
+        ).json()) as { connection: { agents: unknown } }
+      ).connection.agents,
+    ).toEqual([]);
   });
 });

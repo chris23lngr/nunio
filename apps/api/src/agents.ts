@@ -8,6 +8,7 @@ import {
   capabilities,
   capabilityIds,
   capabilitySections,
+  isAgentTool,
   isTemplateId,
   templateIds,
 } from "@nunio/delegation";
@@ -734,17 +735,17 @@ export function registerAgentRoutes(routes: OpenAPIHono<AppBindings>) {
         (await connections.list(p)).map(async (summary) => ({
           detail: await connections.read(p, summary.integrationKey),
           // Handing in by email is offered only in a Chat, never to an Agent.
-          chatOnly: new Set(
+          offered: new Set(
             (await c.get("integrationCatalog").tools(summary.integrationKey))
-              .filter((tool) => tool.chatOnly)
+              .filter(isAgentTool)
               .map((tool) => tool.name),
           ),
         })),
       );
       return c.json(
         details
-          .flatMap(({ detail, chatOnly }) =>
-            detail ? [{ ...detail, chatOnly }] : [],
+          .flatMap(({ detail, offered }) =>
+            detail ? [{ ...detail, offered }] : [],
           )
           .sort((a, b) => a.name.localeCompare(b.name, "de"))
           .map((detail) => ({
@@ -753,7 +754,7 @@ export function registerAgentRoutes(routes: OpenAPIHono<AppBindings>) {
             logo: detail.logo,
             state: detail.connection.state,
             tools: detail.tools.flatMap((tool) =>
-              tool.class === "blocked" || detail.chatOnly.has(tool.name)
+              !detail.offered.has(tool.name)
                 ? []
                 : [
                     {

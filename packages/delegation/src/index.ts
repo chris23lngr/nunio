@@ -9,6 +9,7 @@ export {
   type AgentTrigger,
   checkTrigger,
   createAgents,
+  isAgentTool,
   type PausedBy,
   type Schedules,
 } from "./agents.js";

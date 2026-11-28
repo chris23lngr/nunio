@@ -7795,17 +7795,31 @@
             },
             "description": "Email: the folders nunio may read, by IMAP path."
           },
-          "agentCount": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "How many of the student's Agents use a tool of it."
+          "agents": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "name"
+              ]
+            },
+            "description": "The student's Agents that have a tool of it on that nunio still offers to an Agent, by name."
           }
         },
         "required": [
           "state",
           "accountLabel",
           "folders",
-          "agentCount"
+          "agents"
         ]
       },
       "ConnectionDetail": {

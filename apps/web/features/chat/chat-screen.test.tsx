@@ -2471,7 +2471,7 @@ function connectedIntegrations() {
           state: "connected",
           accountLabel: name,
           folders: [],
-          agentCount: 0,
+          agents: [],
         }
       : null,
     tools: [],
