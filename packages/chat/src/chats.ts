@@ -21,7 +21,11 @@ import { chatContext } from "./context.js";
 import { courseFactsTool } from "./course-facts.js";
 import { historyFrom, historyTurns } from "./history.js";
 import type { ReadableTool } from "./integration-reads.js";
-import { integrationReadTools, modelToolName } from "./integration-reads.js";
+import {
+  integrationReadTools,
+  modelToolName,
+  unavailableLine,
+} from "./integration-reads.js";
 import type { WritableTool } from "./integration-writes.js";
 import { integrationWriteTools } from "./integration-writes.js";
 import type { ChatPart } from "./parts.js";
@@ -330,7 +334,27 @@ export function createChats({
   async function connectionTools(
     p: Principal,
     chatId: string,
-  ): Promise<{ readable: ReadableTool[]; writable: WritableTool[] }> {
+  ): Promise<{
+    readable: ReadableTool[];
+    writable: WritableTool[];
+    /** The Integrations of selected Connections that Need reconnection, by name: they stay selected, without tools. */
+    unavailable: string[];
+  }> {
+    const unavailable = await withOwner(db, p, (tx) =>
+      tx.chatConnection.findMany({
+        where: {
+          chatId,
+          connection: {
+            state: "needs_reconnection",
+            integration: { status: "offered" },
+          },
+        },
+        orderBy: { connection: { integrationKey: "asc" } },
+        select: {
+          connection: { select: { integration: { select: { name: true } } } },
+        },
+      }),
+    );
     const selected = await withOwner(db, p, (tx) =>
       tx.chatConnection.findMany({
         where: {
@@ -394,6 +418,9 @@ export function createChats({
           : [],
       ),
       writable: tools.filter((tool) => tool.class !== "read"),
+      unavailable: unavailable.map(
+        ({ connection }) => connection.integration.name,
+      ),
     };
   }
   /** The student's Connections to these Integrations, by id; null if any of them is missing. */
@@ -417,13 +444,18 @@ export function createChats({
     chatId: string,
     answerId: string = randomUUID(),
   ) {
-    const [history, timeZone, { readable, writable }] = await Promise.all([
-      earlier(p, chatId),
-      plan.timeZone(p),
-      connectionTools(p, chatId),
-    ]);
+    const [history, timeZone, { readable, writable, unavailable }] =
+      await Promise.all([
+        earlier(p, chatId),
+        plan.timeZone(p),
+        connectionTools(p, chatId),
+      ]);
     if (!history) return null;
-    const context = chatContext(clock.now(), timeZone, history.courses);
+    const dated = chatContext(clock.now(), timeZone, history.courses);
+    // A selected Connection that Needs reconnection offers no tools, and the model is told so.
+    const context = unavailable.length
+      ? { ...dated, text: `${dated.text}\n${unavailableLine(unavailable)}` }
+      : dated;
     const turn = createTurn();
     const started: { current?: ArtifactStart; claimed?: boolean } = {};
     const reads = integrationReadTools(turn, integrations, p, readable);

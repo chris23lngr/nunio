@@ -41,6 +41,8 @@ export type IntegrationReadEvent = {
     /** By reason: run_cap past the Run's read limit. */
     refused: { run_cap?: number };
   }[];
+  /** The Connection was found to Need reconnection: by a read, or because the step left its tools out. */
+  needsReconnection?: boolean;
 };
 
 /**
@@ -199,6 +201,8 @@ export type VerlaufEntry =
       integration: { key: string; name: string };
       /** Each tool by nunio's label, with its calls by outcome. */
       tools: (IntegrationReadEvent["tools"][number] & { label: string })[];
+      /** The Connection was found to Need reconnection: "Neu verbinden nötig". */
+      needsReconnection: boolean;
     }
   | {
       type: "action";
@@ -699,6 +703,7 @@ export function createActivity({
                   integration?.tools.find((t) => t.name === tool.name)?.label ??
                   tool.name,
               })),
+              needsReconnection: reads.needsReconnection ?? false,
             };
           }
           if (event.type === "artifact") {

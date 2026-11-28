@@ -24,6 +24,8 @@ export type IntegrationReadOutput = {
   tool: { name: string; label: string };
   /** answered, failed (by the service or reaching it), or refused by nunio's read limit. */
   outcome: "answered" | "failed" | "refused";
+  /** The read found the Connection Needs reconnection. */
+  needsReconnection?: true;
 };
 
 /** A read tool of a Connection the Chat may read, with its pinned definition. */
@@ -54,6 +56,18 @@ export function modelToolName(
     .digest("hex")
     .slice(0, 8);
   return `${name.slice(0, 55)}_${hash}`;
+}
+
+/**
+ * nunio's fixed line naming the Integrations whose Connections Need reconnection: their tools are left out, and the
+ * model can say what it couldn't use. The names are the catalog's, never service text.
+ */
+export function unavailableLine(names: readonly string[]) {
+  const listed =
+    names.length > 1
+      ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`
+      : names[0];
+  return `Unavailable: the student's Connection to ${listed} needs reconnection, so its tools are left out. Only the student can fix this by signing in to it again in nunio. If the request needed it, say that you couldn't use it.`;
 }
 
 /** Whether a stored tool output is an Integration read's. */
@@ -124,7 +138,9 @@ export function integrationReadTools(
           signal: abortSignal ?? new AbortController().signal,
         });
         turn.give(toolCallId, read.text);
-        return output(read.outcome);
+        return read.needsReconnection
+          ? { ...output(read.outcome), needsReconnection: true }
+          : output(read.outcome);
       },
       toModelOutput: turn.modelOutput,
     });

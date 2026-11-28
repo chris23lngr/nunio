@@ -58,6 +58,7 @@ import {
   integrationReadTools,
   isIntegrationRead,
   maxReadsPerRun,
+  unavailableLine,
 } from "./integration-reads.js";
 import type { ChatPart } from "./parts.js";
 import { retryRateLimited } from "./retry.js";
@@ -123,6 +124,28 @@ export type RunEnd =
 type ConnectionTools = { connectionId: string; tools: string[] }[];
 
 /**
+ * The Connections a Run started with a tool on that now Need reconnection, through an offered Integration: the step
+ * leaves their tools out and names them (#261).
+ */
+async function unavailableOf(tx: Transaction, snapshot: ConnectionTools) {
+  return tx.connection.findMany({
+    where: {
+      id: {
+        in: snapshot.filter((c) => c.tools.length).map((c) => c.connectionId),
+      },
+      state: "needs_reconnection",
+      integration: { status: "offered" },
+    },
+    orderBy: { integrationKey: "asc" },
+    select: {
+      id: true,
+      integrationKey: true,
+      integration: { select: { name: true } },
+    },
+  });
+}
+
+/**
  * The read tools a Run's step offers: those it started with on, of its Connections that are still Connected through
  * an offered MCP Integration. Email's tools join with its read slice (#292).
  */
@@ -165,13 +188,26 @@ async function readableToolsOf(
   });
 }
 
-/** A step's Integration reads as Verlauf events, one per Connection, counting each tool's calls by outcome. */
+/**
+ * A step's Integration reads as Verlauf events, one per Connection, counting each tool's calls by outcome. A
+ * Connection found to Need reconnection is flagged: one its reads found so, and one the step left out because it
+ * already did, unless an earlier step's event flagged it.
+ */
 function integrationReadEvents(
   n: number,
   readable: readonly ReadableTool[],
   outputs: IntegrationReadOutput[],
+  unavailable: readonly { id: string; integrationKey: string }[],
 ) {
   const events = new Map<string, IntegrationReadEvent>();
+  for (const connection of unavailable)
+    events.set(connection.id, {
+      step: n,
+      integrationKey: connection.integrationKey,
+      connectionId: connection.id,
+      tools: [],
+      needsReconnection: true,
+    });
   for (const output of outputs) {
     const connectionId = readable.find(
       (tool) => tool.integration.key === output.integration.key,
@@ -191,6 +227,7 @@ function integrationReadEvents(
       counts = { name: output.tool.name, answered: 0, failed: 0, refused: {} };
       event.tools.push(counts);
     }
+    if (output.needsReconnection) event.needsReconnection = true;
     // A refused read went over the Run's read limit: the only refusal a read has yet.
     if (output.outcome === "refused")
       counts.refused.run_cap = (counts.refused.run_cap ?? 0) + 1;
@@ -547,15 +584,20 @@ export function createAgentRuns({
           },
         });
         // The Run's reads so far, which count toward its read limit.
-        const readsMade = readsIn(
-          await tx.runEvent.findMany({
-            where: { runId, type: "integration_read" },
-            select: { detail: true },
-          }),
-        );
-        const readable = await readableToolsOf(
-          tx,
-          (run.connectionTools as ConnectionTools | null) ?? [],
+        const readEvents = await tx.runEvent.findMany({
+          where: { runId, type: "integration_read" },
+          select: { detail: true },
+        });
+        const readsMade = readsIn(readEvents);
+        const snapshot = (run.connectionTools as ConnectionTools | null) ?? [];
+        const readable = await readableToolsOf(tx, snapshot);
+        const unavailable = await unavailableOf(tx, snapshot);
+        // Connections an earlier step's event already flagged: the Verlauf names each once per Run.
+        const flagged = new Set(
+          readEvents
+            .map((event) => event.detail as IntegrationReadEvent)
+            .filter((detail) => detail.needsReconnection)
+            .map((detail) => detail.connectionId),
         );
         const transcripts = await Promise.all(
           run.steps.map((step) =>
@@ -573,15 +615,32 @@ export function createAgentRuns({
               : null,
           ),
         );
-        return { run, transcripts, performed, started, readsMade, readable };
+        return {
+          run,
+          transcripts,
+          performed,
+          started,
+          readsMade,
+          readable,
+          unavailable,
+          flagged,
+        };
       });
       if ("done" in loaded)
         return loaded.done!.partsContent
           ? outcome(loaded.done!.answered, loaded.done!.calls)
           : { status: "failed", reason: "step_interrupted" };
       if ("ended" in loaded) return { status: "refused", reason: "run_ended" };
-      const { run, transcripts, performed, started, readsMade, readable } =
-        loaded;
+      const {
+        run,
+        transcripts,
+        performed,
+        started,
+        readsMade,
+        readable,
+        unavailable,
+        flagged,
+      } = loaded;
       // A Source deleted or a Connection Disconnected since takes the earlier steps with it, so the Run cannot go on
       // from them; a Disconnect is named first, as when opening.
       if (transcripts.some((transcript) => transcript === null))
@@ -708,6 +767,12 @@ export function createAgentRuns({
         : [];
       const input = {
         instructions: run.instructions ?? "",
+        // The Agent isn't Paused: it carries on without the Connection and can say so in its summary.
+        ...(unavailable.length && {
+          unavailable: unavailableLine(
+            unavailable.map((c) => c.integration.name),
+          ),
+        }),
         messages: [
           {
             role: "user" as const,
@@ -919,7 +984,12 @@ export function createAgentRuns({
           ...(stepped.value.toolResults.length > integrationReads.length
             ? [{ key: `read:${n}`, type: "read" as const, detail: readEvent }]
             : []),
-          ...integrationReadEvents(n, readable, integrationReads),
+          ...integrationReadEvents(
+            n,
+            readable,
+            integrationReads,
+            unavailable.filter((c) => !flagged.has(c.id)),
+          ),
         ]);
         return answered;
       });

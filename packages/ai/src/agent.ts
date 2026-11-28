@@ -12,6 +12,8 @@ export interface AgentStep {
   tools: ToolSet;
   /** The Run's last allowed step, in which the model must answer instead of calling a tool. */
   last: boolean;
+  /** nunio's fixed line naming Integrations whose Connections Need reconnection, added to the system prompt. */
+  unavailable?: string;
 }
 
 export interface AgentModel {
@@ -56,17 +58,17 @@ const system = [
   "When you are done, end with a summary for the student of what you found and what they should know or do next: plain text in the language of the Instructions, at most 600 characters, without links, Markdown or citation tags.",
 ].join("\n");
 
-/** The system prompt with the Agent's Instructions, which follow it as the student's request. */
-const instructionsOf = (instructions: string) =>
-  `${system}\n\nThe student's Instructions:\n${instructions}`;
+/** The system prompt with nunio's line on unavailable Integrations, then the Agent's Instructions as the request. */
+const instructionsOf = (instructions: string, unavailable?: string) =>
+  `${system}${unavailable ? `\n${unavailable}` : ""}\n\nThe student's Instructions:\n${instructions}`;
 
 /** Runs an Agent's model steps on `model`: the Model its Run snapshotted, resolved per step. */
 export function createAgentModel(model: RegisteredModel): AgentModel {
   const agentModel: AgentModel = {
     modelKey: model.key,
-    estimateMicroUsd: ({ instructions, messages, tools }) =>
+    estimateMicroUsd: ({ instructions, unavailable, messages, tools }) =>
       model.estimateMicroUsd([
-        instructionsOf(instructions),
+        instructionsOf(instructions, unavailable),
         ...messages.map((message) => JSON.stringify(message.content)),
         ...Object.entries(tools).map(([name, tool]) =>
           JSON.stringify({
@@ -77,13 +79,16 @@ export function createAgentModel(model: RegisteredModel): AgentModel {
         ),
       ]),
     async step(step, { signal }) {
-      const { instructions, messages, tools, last } = step;
+      const { instructions, unavailable, messages, tools, last } = step;
       const offered = Object.keys(tools).length > 0;
       const result = await generateText({
         model: model.model,
         ...model.callSettings,
         abortSignal: signal,
-        instructions: { role: "system", content: instructionsOf(instructions) },
+        instructions: {
+          role: "system",
+          content: instructionsOf(instructions, unavailable),
+        },
         messages,
         tools,
         // Withholding tools, never forcing one (ADR-0011): the last step must answer.
