@@ -123,7 +123,7 @@ function coversMcpUrl(resource: string, mcpUrl: string): boolean {
 }
 
 /** When the access token expires, or null when the vendor named no lifetime nunio can turn into a date. */
-function expiryOf(expiresIn: number | undefined): string | null {
+export function expiryOf(expiresIn: number | undefined): string | null {
   if (expiresIn === undefined || !Number.isFinite(expiresIn) || expiresIn < 0)
     return null;
   const at = new Date(Date.now() + expiresIn * 1000);

@@ -11,9 +11,10 @@ import type { PrismaClient } from "@nunio/db";
 import type { Executor, ExecutorResult } from "@nunio/delegation";
 import { principal } from "@nunio/delegation";
 import type { ConnectionCredentialKeys } from "@nunio/keys";
+import type { McpAccess, McpServer } from "./access.js";
+import { connectionAccess, NeedsReconnection, Unavailable } from "./access.js";
 import { publicFetch } from "./public-fetch.js";
-import type { McpServer } from "./reads.js";
-import { connect, serverOf, Unavailable } from "./reads.js";
+import { connect, SignInRefused } from "./reads.js";
 import type { ToolResult } from "./shape.js";
 import { shapeError, shapeResult } from "./shape.js";
 
@@ -84,27 +85,25 @@ function isToolCall(init: RequestInit | undefined) {
 const notSent = () =>
   failed("not_sent", "The service could not be reached. Nothing was sent.");
 
-/** The service refused the Connection's sign-in, which only reconnecting fixes. */
-const refusedSignIn = (status: number) =>
+/** The Connection needs reconnection: nothing was sent, and only the student signing in again fixes it. */
+const needsReconnection = () =>
   failed(
     "needs_reconnection",
-    `The service refused the Connection's sign-in (HTTP ${status}); the student must reconnect it.`,
+    "The service refused the Connection's sign-in; the student must reconnect it. Nothing was done.",
   );
 
-const statusOf = (error: unknown) =>
-  MCPClientError.isInstance(error) ? error.statusCode : undefined;
+/** The service refused the write's sign-in, so it applied nothing: a 401, or a 403 `insufficient_scope`. */
+type Refused = { refused: SignInRefused["reason"] };
 
 /** A failure to open the session, before any call went out. */
-function sessionFailure(error: unknown) {
-  const status = statusOf(error);
-  return status === 401 || status === 403 ? refusedSignIn(status) : notSent();
-}
+const sessionFailure = (error: unknown): ExecutorResult | Refused =>
+  error instanceof SignInRefused ? { refused: error.reason } : notSent();
 
 /** What a tool call's answer, or its failure after it was sent, makes of the write. */
 function outcomeOf(
   answer: { ok: true; value: ToolResult } | { ok: false; error: unknown },
   sent: boolean,
-): ExecutorResult {
+): ExecutorResult | Refused {
   if (answer.ok) {
     const text = shapeResult(answer.value);
     return answer.value.isError
@@ -112,12 +111,12 @@ function outcomeOf(
       : { status: "done", effect: {}, result: text };
   }
   const { error } = answer;
+  if (error instanceof SignInRefused) return { refused: error.reason };
   if (MCPClientError.isInstance(error)) {
     // A JSON-RPC error is the service's answer: it took no effect, and its message is service text.
     if (error.code !== undefined)
       return failed("service_error", shapeError(error.message));
     const status = error.statusCode;
-    if (status === 401 || status === 403) return refusedSignIn(status);
     // A 5xx may have been applied before it failed.
     if (status !== undefined && status >= 500) return { status: "ambiguous" };
     if (status !== undefined)
@@ -160,32 +159,79 @@ export function guardedSend(base: typeof fetch, signal: AbortSignal) {
 /** Whether a failure to load the Connection or open its session is one nunio expects, not a fault to look into. */
 const expected = (error: unknown) =>
   error instanceof Unavailable ||
+  error instanceof SignInRefused ||
   MCPClientError.isInstance(error) ||
   (error instanceof TypeError && error.message === "fetch failed");
+
+interface WriteOptions {
+  fakes: boolean;
+  signal: AbortSignal;
+  /** Which addresses count as public; a test seam. */
+  allowed?: (address: string) => boolean;
+  /** How long a sent call may take to answer at all; a test seam. */
+  answerTimeoutMs?: number;
+}
+
+/** Logs a fault, such as missing master keys or a database error, to be fixed; nothing was sent. */
+function logUnexpected(error: unknown) {
+  if (!expected(error))
+    console.error(
+      JSON.stringify({
+        msg: "an Integration write could not be opened",
+        error: error instanceof Error ? error.name : typeof error,
+        message: error instanceof Error ? error.message : undefined,
+      }),
+    );
+}
 
 /**
  * Calls one write tool on an MCP server with a client of its own and no retry. `signal` is the gate's timeout: it
  * may stop opening the session, but a call once sent is never aborted by it. Past `signal` the write is `ambiguous`;
  * the call runs on to its own answer or `ANSWER_TIMEOUT_MS`, then its client and connections are let go.
+ *
+ * A 401 means the service applied nothing, so the token is refreshed once and the write tried again. A 401 after
+ * that, a refused refresh or a 403 `insufficient_scope` sets Needs reconnection.
  */
 export async function callMcpWrite(
-  server: () => Promise<McpServer>,
+  access: McpAccess,
   toolName: string,
   args: Record<string, unknown>,
-  {
-    fakes,
-    signal,
-    allowed,
-    answerTimeoutMs = ANSWER_TIMEOUT_MS,
-  }: {
-    fakes: boolean;
-    signal: AbortSignal;
-    /** Which addresses count as public; a test seam. */
-    allowed?: (address: string) => boolean;
-    /** How long a sent call may take to answer at all; a test seam. */
-    answerTimeoutMs?: number;
-  },
+  options: WriteOptions,
 ): Promise<ExecutorResult> {
+  /** Loading or refreshing the credentials, with nothing sent. */
+  const loaded = async (load: () => Promise<McpServer>) => {
+    try {
+      return await load();
+    } catch (error) {
+      if (error instanceof NeedsReconnection) return needsReconnection();
+      logUnexpected(error);
+      return notSent();
+    }
+  };
+  let server = await loaded(() => access.server());
+  for (let refreshed = false; ; refreshed = true) {
+    if ("status" in server) return server;
+    const outcome = await writeOnce(server, toolName, args, options);
+    if (!("refused" in outcome)) return outcome;
+    if (outcome.refused === "unauthorized" && !refreshed) {
+      // The gate gave up meanwhile: the write is recorded as not sent, so it must not go out later.
+      if (options.signal.aborted) return notSent();
+      const stale = server;
+      server = await loaded(() => access.refreshed(stale));
+      continue;
+    }
+    await access.refused(outcome.refused);
+    return needsReconnection();
+  }
+}
+
+/** One attempt at a write with `server`'s token; a refused sign-in is handed back to `callMcpWrite`. */
+async function writeOnce(
+  server: McpServer,
+  toolName: string,
+  args: Record<string, unknown>,
+  { fakes, signal, allowed, answerTimeoutMs = ANSWER_TIMEOUT_MS }: WriteOptions,
+): Promise<ExecutorResult | Refused> {
   const transport = publicFetch(fakes, {
     timeoutMs: CONNECT_TIMEOUT_MS,
     headersTimeoutMs: answerTimeoutMs,
@@ -196,7 +242,7 @@ export async function callMcpWrite(
   const guard = guardedSend(transport, signal);
   let client: MCPClient;
   try {
-    client = await connect(await server(), {
+    client = await connect(server, {
       fakes,
       timeoutMs: CONNECT_TIMEOUT_MS,
       signal,
@@ -205,15 +251,8 @@ export async function callMcpWrite(
     });
   } catch (error) {
     void transport.destroy().catch(() => {});
-    // Nothing was sent either way; a fault such as missing master keys or a database error is logged to be fixed.
-    if (!expected(error))
-      console.error(
-        JSON.stringify({
-          msg: "an Integration write could not be opened",
-          error: error instanceof Error ? error.name : typeof error,
-          message: error instanceof Error ? error.message : undefined,
-        }),
-      );
+    // Nothing was sent either way.
+    logUnexpected(error);
     return sessionFailure(error);
   }
   /** Lets the write's client and connections go, however its client's closing goes. */
@@ -287,17 +326,21 @@ export function createIntegrationExecutor({
         throw new Error(
           `The integration executor can't perform ${intent.kind}`,
         );
-      return callMcpWrite(
-        () =>
-          serverOf(
-            { db, credentials: credentials() },
-            principal.fromSession({ studentId }),
-            intent.connectionId,
-          ),
-        intent.toolName,
-        intent.arguments,
-        { fakes, signal },
-      );
+      let access: McpAccess;
+      try {
+        access = connectionAccess(
+          { db, credentials: credentials(), fakes },
+          principal.fromSession({ studentId }),
+          intent.connectionId,
+        );
+      } catch (error) {
+        logUnexpected(error);
+        return notSent();
+      }
+      return callMcpWrite(access, intent.toolName, intent.arguments, {
+        fakes,
+        signal,
+      });
     },
     // No MCP server honours nunio's idempotency keys, so a write left in flight is never known and never retried.
     async lookup() {

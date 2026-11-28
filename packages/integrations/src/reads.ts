@@ -9,8 +9,9 @@ import type { MCPClient } from "@ai-sdk/mcp";
 import { createMCPClient, MCPClientError } from "@ai-sdk/mcp";
 import type { PrismaClient } from "@nunio/db";
 import type { Principal } from "@nunio/delegation";
-import { withOwner } from "@nunio/delegation";
 import type { ConnectionCredentialKeys } from "@nunio/keys";
+import type { McpAccess, McpServer } from "./access.js";
+import { connectionAccess, NeedsReconnection, Unavailable } from "./access.js";
 import { publicFetch } from "./public-fetch.js";
 import type { ToolResult } from "./shape.js";
 import { shapeError, shapeResult } from "./shape.js";
@@ -28,6 +29,8 @@ const DEFAULT_RETRY_DELAY_MS = 500;
 export interface ReadResult {
   outcome: "answered" | "failed";
   text: string;
+  /** The read found the Connection needs reconnection; it is marked so. */
+  needsReconnection?: true;
 }
 
 /** A Connection's reads for one turn or step. Nothing is opened until the first read. */
@@ -42,16 +45,13 @@ export interface ReadSession {
   close(): Promise<void>;
 }
 
-/** Where an MCP Connection is read: its catalog server, and the student's access token. */
-export interface McpServer {
-  mcpUrl: string;
-  /** http (Streamable HTTP, with SSE as the fallback) or sse. */
-  transport: string;
-  accessToken: string;
+/** The service refused the Connection's sign-in: a 401, or a 403 `insufficient_scope`. */
+export class SignInRefused extends Error {
+  constructor(readonly reason: "unauthorized" | "insufficient_scope") {
+    super(`The service refused the Connection's sign-in (${reason})`);
+    this.name = "SignInRefused";
+  }
 }
-
-/** The Connection can't be read: gone, not Connected, or not through an offered MCP Integration. */
-export class Unavailable extends Error {}
 
 /** The read's 30 s ran out before nunio could send the call. */
 class DeadlinePassed extends Error {}
@@ -136,6 +136,19 @@ function serverFetch(
     const observed = retryAfter.getStore();
     if (observed) observed.ms = undefined;
     const response = await base(input, init);
+    // Refused sign-ins are told apart here: the SDK's error keeps only the status.
+    if (
+      response.status === 401 ||
+      (response.status === 403 &&
+        /\binsufficient_scope\b/.test(
+          response.headers.get("www-authenticate") ?? "",
+        ))
+    ) {
+      void response.body?.cancel().catch(() => {});
+      throw new SignInRefused(
+        response.status === 401 ? "unauthorized" : "insufficient_scope",
+      );
+    }
     if (observed && (response.status === 429 || response.status >= 500))
       observed.ms = retryAfterMs(response.headers.get("retry-after"));
     if (
@@ -212,8 +225,7 @@ function failureOf(
       text: "This Connection can't be read right now.",
     };
   if (MCPClientError.isInstance(error)) {
-    // A JSON-RPC error is the service's answer: its message is service text. A 401 or 403 is final like any 4xx
-    // until refreshing and Needs reconnection come (#304).
+    // A JSON-RPC error is the service's answer: its message is service text.
     if (error.code !== undefined)
       return { kind: "service", message: error.message };
     const status = error.statusCode;
@@ -237,16 +249,29 @@ function failureOf(
  */
 const lostConnection = (error: unknown) =>
   !(error instanceof Unavailable) &&
+  !(error instanceof SignInRefused) &&
   !(error instanceof DeadlinePassed) &&
   !(MCPClientError.isInstance(error) && error.statusCode !== undefined);
+
+/** What the model is told of a Connection found to need reconnection. */
+export const NEEDS_RECONNECTION_TEXT =
+  "This Connection needs reconnection: the student must sign in to it again in nunio. Its tools are unavailable until then.";
+
+/** A read that found the Connection needs reconnection; it is marked so and never retried. */
+const needsReconnection = (): ReadResult => ({
+  outcome: "failed",
+  text: NEEDS_RECONNECTION_TEXT,
+  needsReconnection: true,
+});
 
 /**
  * A read session on an MCP server. A read retries once after a transport failure, a 429 or a 5xx, after the
  * `Retry-After` the service names (at most 5 s) and within `signal`; a tool error, a JSON-RPC error or another 4xx
- * is final.
+ * is final. A 401 refreshes the token once and tries again at once; a 401 after that, a refused refresh or a 403
+ * `insufficient_scope` sets Needs reconnection.
  */
 export function openMcpReads(
-  server: () => Promise<McpServer>,
+  access: McpAccess,
   {
     fakes,
     timeoutMs = READ_TIMEOUT_MS,
@@ -257,14 +282,17 @@ export function openMcpReads(
   },
 ): ReadSession {
   let client: Promise<MCPClient> | undefined;
+  /** The server and token the session's client was opened with. */
+  let current: McpServer | undefined;
   /** The session's client, opened by the first read that needs it, within that read's deadline. */
   const opened = (signal: AbortSignal, until: number) => {
     if (client) return client;
     const seen: { ms?: number } = {};
     const opening: Promise<MCPClient> = retryAfter
-      .run(seen, async () =>
-        connect(await server(), { fakes, timeoutMs, signal, until }),
-      )
+      .run(seen, async () => {
+        current = await access.server();
+        return connect(current, { fakes, timeoutMs, signal, until });
+      })
       .catch((error: unknown) => {
         // Opened again by the retry or the next read.
         if (client === opening) client = undefined;
@@ -282,6 +310,8 @@ export function openMcpReads(
   };
   return {
     async read(toolName, args, { signal }) {
+      // Whether this read refreshed the token after a 401: a second 401 means only signing in again helps.
+      let refreshed = false;
       for (let attempt = 1; ; attempt++) {
         const observed: { ms?: number } = {};
         // The read's time, opening the client included.
@@ -307,6 +337,28 @@ export function openMcpReads(
           };
         } catch (error) {
           signal.throwIfAborted();
+          if (error instanceof NeedsReconnection) return needsReconnection();
+          if (error instanceof SignInRefused) {
+            if (used) discard(used);
+            if (error.reason === "unauthorized" && !refreshed && current) {
+              refreshed = true;
+              try {
+                await access.refreshed(current);
+              } catch (refreshError) {
+                if (refreshError instanceof NeedsReconnection)
+                  return needsReconnection();
+                return {
+                  outcome: "failed",
+                  text: "The service could not be reached.",
+                };
+              }
+              // The refreshed token is tried at once; it doesn't count as the read's retry.
+              attempt--;
+              continue;
+            }
+            await access.refused(error.reason);
+            return needsReconnection();
+          }
           const failure = failureOf(error);
           if (failure.kind === "service")
             return { outcome: "failed", text: shapeError(failure.message) };
@@ -337,43 +389,6 @@ export function openMcpReads(
   };
 }
 
-/** The Connection's server and token, if it is the student's, Connected, and through an offered MCP Integration. */
-export async function serverOf(
-  {
-    db,
-    credentials,
-  }: { db: PrismaClient; credentials: ConnectionCredentialKeys },
-  p: Principal,
-  connectionId: string,
-): Promise<McpServer> {
-  const row = await withOwner(db, p, (tx) =>
-    tx.connection.findFirst({
-      where: { id: connectionId, state: "connected" },
-      include: { credential: true, integration: true },
-    }),
-  );
-  const { integration, credential } = row ?? {};
-  if (
-    !row ||
-    !credential ||
-    integration?.kind !== "mcp" ||
-    integration.status !== "offered"
-  )
-    throw new Unavailable();
-  if (!integration.mcpUrl) throw new Unavailable();
-  const { accessToken } = JSON.parse(
-    credentials.open(row.id, {
-      version: credential.keyVersion,
-      ciphertext: credential.ciphertext,
-    }),
-  ) as { accessToken: string };
-  return {
-    mcpUrl: integration.mcpUrl,
-    transport: integration.transport ?? "http",
-    accessToken,
-  };
-}
-
 /** Reads through a student's Connections, under their owner context; credentials never leave this module. */
 export function createIntegrationReads({
   db,
@@ -388,7 +403,7 @@ export function createIntegrationReads({
     /** A lazy read session on one of the student's Connections; it reads the credentials at its first read. */
     open(p: Principal, connectionId: string): ReadSession {
       return openMcpReads(
-        () => serverOf({ db, credentials }, p, connectionId),
+        connectionAccess({ db, credentials, fakes }, p, connectionId),
         { fakes },
       );
     },

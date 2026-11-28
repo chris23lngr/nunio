@@ -1,8 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
+import type { McpAccess, McpServer } from "../access.js";
 import type { FakeMcpServer } from "./mcp-server.js";
 
-/** An access token from the fake, through DCR and PKCE as a vendor would issue one. */
-export async function tokenFrom(server: FakeMcpServer) {
+/** Tokens from the fake, through DCR (a public client) and PKCE as a vendor would issue them, with the client. */
+export async function tokensFrom(server: FakeMcpServer) {
   const redirect = "http://localhost/callback";
   const client = (await (
     await fetch(`${server.url}/register`, {
@@ -38,6 +39,29 @@ export async function tokenFrom(server: FakeMcpServer) {
         client_id: client.client_id,
       }),
     })
-  ).json()) as { access_token: string };
-  return tokens.access_token;
+  ).json()) as { access_token: string; refresh_token: string };
+  return { ...tokens, clientId: client.client_id };
+}
+
+/** An access token from the fake, through DCR and PKCE as a vendor would issue one. */
+export async function tokenFrom(server: FakeMcpServer) {
+  return (await tokensFrom(server)).access_token;
+}
+
+/**
+ * A Connection's access that hands out `server` and refreshes to the same token, so a second 401 is refused for good;
+ * `refusals` records each cause it was told.
+ */
+export function fixedAccess(
+  server: () => Promise<McpServer>,
+): McpAccess & { refusals: string[] } {
+  const refusals: string[] = [];
+  return {
+    server,
+    refreshed: () => server(),
+    async refused(cause) {
+      refusals.push(cause);
+    },
+    refusals,
+  };
 }

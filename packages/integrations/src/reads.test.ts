@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { openMcpReads } from "./reads.js";
-import { tokenFrom } from "./testing/access-token.js";
+import { fixedAccess, tokenFrom } from "./testing/access-token.js";
 import type { FakeMcpServer } from "./testing.js";
 import { startFakeMcpServer } from "./testing.js";
 
@@ -25,7 +25,11 @@ const callsTo = (tool: string) =>
 
 function session(fakes = true) {
   return openMcpReads(
-    async () => ({ mcpUrl: fake.mcpUrl, transport: "http", accessToken }),
+    fixedAccess(async () => ({
+      mcpUrl: fake.mcpUrl,
+      transport: "http",
+      accessToken,
+    })),
     { fakes },
   );
 }
@@ -204,11 +208,11 @@ describe("reading through a legacy SSE server", () => {
 
   it("falls back to SSE when the server has no Streamable HTTP", async () => {
     const reads = openMcpReads(
-      async () => ({
+      fixedAccess(async () => ({
         mcpUrl: sse.mcpUrl,
         transport: "http",
         accessToken: sseToken,
-      }),
+      })),
       { fakes: true },
     );
 
@@ -225,11 +229,11 @@ describe("reading through a legacy SSE server", () => {
 
   it("opens a new stream for its one retry after the stream dropped", async () => {
     const reads = openMcpReads(
-      async () => ({
+      fixedAccess(async () => ({
         mcpUrl: sse.mcpUrl,
         transport: "sse",
         accessToken: sseToken,
-      }),
+      })),
       { fakes: true, timeoutMs: 1_000 },
     );
     const before = sseCalls("notes.read");
@@ -265,7 +269,11 @@ describe("waiting before a retry", () => {
       headers: { "retry-after": "10" },
     }));
     const reads = openMcpReads(
-      async () => ({ mcpUrl: server.mcpUrl, transport: "http", accessToken }),
+      fixedAccess(async () => ({
+        mcpUrl: server.mcpUrl,
+        transport: "http",
+        accessToken,
+      })),
       { fakes: true },
     );
 
@@ -300,7 +308,11 @@ describe("waiting before a retry", () => {
         : result(message.id, { content: [{ type: "text", text: "Notiz" }] });
     });
     const reads = openMcpReads(
-      async () => ({ mcpUrl: server.mcpUrl, transport: "http", accessToken }),
+      fixedAccess(async () => ({
+        mcpUrl: server.mcpUrl,
+        transport: "http",
+        accessToken,
+      })),
       { fakes: true },
     );
 
@@ -325,7 +337,11 @@ describe("a read's deadline", () => {
       return { status: 405 };
     });
     const reads = openMcpReads(
-      async () => ({ mcpUrl: server.mcpUrl, transport: "http", accessToken }),
+      fixedAccess(async () => ({
+        mcpUrl: server.mcpUrl,
+        transport: "http",
+        accessToken,
+      })),
       { fakes: true, timeoutMs: 600 },
     );
 
