@@ -45,7 +45,10 @@ import type { WorkflowBundle } from "@temporalio/worker";
 import { bundleWorkflowCode, Worker } from "@temporalio/worker";
 import { MockLanguageModelV4 } from "ai/test";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { createAgentRunActivities } from "./agent-run-activities.js";
+import {
+  createAgentRunActivities,
+  integrationReadsFromEnv,
+} from "./agent-run-activities.js";
 import { artifactRunStarter } from "./artifact-activities.js";
 
 const taskQueue = "agent-runs-test";
@@ -3299,6 +3302,142 @@ describe("an Agent's Run reading through its Connections (#300)", () => {
     expect((await outreach.inbox(s.p)).notices).toMatchObject([
       { text: null, gone: "connection_disconnected" },
     ]);
+  });
+
+  it("seals a Briefing it writes after reading under the Connection, leaving the Notice it bundles readable", async () => {
+    const s = await started({ held: [{ id: "createBriefing", mode: null }] });
+    const connectionId = await connect(s.studentId, "testnotizen");
+    expect(
+      await turnOn(s, [
+        { integrationKey: "testnotizen", tools: ["notes.read"] },
+      ]),
+    ).toBe("ok");
+    // An earlier Run's Notice, drawn from nothing, leaves something open to bundle.
+    const noticeRunId = randomUUID();
+    await admin.run.create({
+      data: {
+        id: noticeRunId,
+        studentId: s.studentId,
+        agentId: s.agentId,
+        workflowId: `agentRun/${noticeRunId}`,
+        startedAt: clock.now(),
+        status: "done",
+      },
+    });
+    await admin.$transaction(async (tx) => {
+      const text = await createDerivedText(keys).seal(
+        tx,
+        noticeTextId(noticeRunId),
+        [],
+        "Übungsblatt 3 ist bis Freitag fällig.",
+        [],
+      );
+      await tx.notice.create({
+        data: {
+          id: randomUUID(),
+          studentId: s.studentId,
+          agentId: s.agentId,
+          runId: noticeRunId,
+          textContent: text!.content,
+          textKey: text!.contentKey,
+          derivedFrom: text!.derivedFrom,
+          derivedFromConnections: text!.derivedFromConnections!,
+        },
+      });
+    });
+    script = [
+      () => calls("testnotizen__notes_read", { id: "note-2" }),
+      () => calls("inbox", {}),
+      () =>
+        calls("createBriefing", {
+          text: "Prof. Lenz trifft dich am Dienstag; Übungsblatt 3 bis Freitag.",
+          notices: ["N1"],
+        }),
+      () => says("Briefing geschrieben."),
+    ];
+
+    expect(await run(s)).toEqual({ status: "done" });
+
+    expect(
+      await admin.briefing.findFirstOrThrow({
+        where: { runId: s.runId },
+        select: { derivedFromConnections: true },
+      }),
+    ).toEqual({ derivedFromConnections: [connectionId] });
+    expect((await outreach.inbox(s.p)).briefings).toMatchObject([
+      {
+        text: "Prof. Lenz trifft dich am Dienstag; Übungsblatt 3 bis Freitag.",
+        gone: null,
+      },
+    ]);
+    await admin.connection.delete({ where: { id: connectionId } });
+    const inbox = await outreach.inbox(s.p);
+    expect(inbox.briefings).toMatchObject([
+      { text: null, gone: "connection_disconnected" },
+    ]);
+    expect(inbox.notices).toMatchObject([
+      { text: "Übungsblatt 3 ist bis Freitag fällig.", gone: null },
+    ]);
+  });
+
+  it("runs to its end on a worker without the Connection credential keys, recording each read as failed", async () => {
+    const { s, connectionId } = await readingAgent();
+    const before = fake.calls.length;
+    const withKeys = reading;
+    // As the worker builds its reads without CONNECTION_CREDENTIAL_KEY_VERSION and CONNECTION_CREDENTIAL_MASTER_KEYS.
+    reading = integrationReadsFromEnv({}, runtime);
+    script = [
+      () => [
+        ...calls("testnotizen__notes_search", { query: "Projekt" }),
+        ...calls("testnotizen__notes_read", { id: "note-2" }),
+      ],
+      () => says("Deine Notizen konnte ich nicht lesen."),
+    ];
+    try {
+      expect(await run(s)).toEqual({ status: "done" });
+    } finally {
+      reading = withKeys;
+    }
+
+    expect(fake.calls.length).toBe(before);
+    expect(JSON.stringify(prompts[1])).toContain(
+      "This Connection can't be read right now.",
+    );
+    expect(await integrationEntries(s)).toEqual([
+      {
+        type: "integration_read",
+        at: expect.any(Date),
+        step: 1,
+        integration: { key: "testnotizen", name: "Testnotizen" },
+        tools: [
+          {
+            name: "notes.search",
+            label: "Notizen durchsuchen",
+            answered: 0,
+            failed: 1,
+            refused: {},
+          },
+          {
+            name: "notes.read",
+            label: "Notiz lesen",
+            answered: 0,
+            failed: 1,
+            refused: {},
+          },
+        ],
+      },
+    ]);
+    expect(await activity.run(s.p, s.agentId, s.runId)).toMatchObject({
+      status: "done",
+      summary: "Deine Notizen konnte ich nicht lesen.",
+    });
+    // A failed read still counts as one, so what follows is sealed under the Connection.
+    expect(
+      await admin.run.findUniqueOrThrow({
+        where: { id: s.runId },
+        select: { derivedFromConnections: true },
+      }),
+    ).toEqual({ derivedFromConnections: [connectionId] });
   });
 
   it("makes at most 20 Integration reads across its steps, refusing more with run_cap and carrying on", async () => {
