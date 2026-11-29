@@ -21,6 +21,7 @@ import type { Principal } from "@nunio/delegation";
 import { accessRefusal, withOwner } from "@nunio/delegation";
 import type { ConnectionCredentialKeys, SourceKeys } from "@nunio/keys";
 import type { OAuthCredential } from "./access.js";
+import { setConnected } from "./access.js";
 import { isPublic } from "./email/servers.js";
 import { publicFetch } from "./public-fetch.js";
 
@@ -629,23 +630,18 @@ export function createOAuthConnect({
         if (connection.accountId !== null && connection.accountId !== accountId)
           return failed("account_mismatch");
         const sealed = sealedFor(connection.id);
-        const reconnected = await withOwner(db, p, async (tx) => {
-          const { count } = await tx.connection.updateMany({
-            where: { id: connection.id, integrationKey },
+        const reconnected = await withOwner(db, p, (tx) =>
+          setConnected(tx, {
+            connectionId: connection.id,
+            integrationKey,
+            sealed,
+            // A Connection made before nunio recorded account ids takes the id it now signed in to.
             data: {
-              state: "connected",
-              stateCause: null,
-              stateSince: new Date(),
               accountLabel,
+              accountId: connection.accountId ?? accountId,
             },
-          });
-          if (count !== 1) return false;
-          await tx.connectionCredential.update({
-            where: { connectionId: connection.id },
-            data: { keyVersion: sealed.version, ciphertext: sealed.ciphertext },
-          });
-          return true;
-        });
+          }),
+        );
         return reconnected ? { ok: true, reconnect } : failed("gone");
       }
 

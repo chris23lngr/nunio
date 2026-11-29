@@ -459,7 +459,7 @@ describe("the integration executor", () => {
     });
   });
 
-  it("sends nothing on a Connection that Needs reconnection", async () => {
+  it("sends nothing on a Connection that Needs reconnection, and fails as needing reconnection", async () => {
     const c = await connection("needs_reconnection");
     const before = fake.calls.length;
 
@@ -468,7 +468,10 @@ describe("the integration executor", () => {
       c,
     );
 
-    expect(result).toMatchObject({ status: "rejected", detail: "not_sent" });
+    expect(result).toMatchObject({
+      status: "rejected",
+      detail: "needs_reconnection",
+    });
     expect(fake.calls.length).toBe(before);
   });
 

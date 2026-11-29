@@ -3,7 +3,7 @@ import type { PrismaClient } from "@nunio/db";
 import type { Principal, Transaction } from "@nunio/delegation";
 import { accessRefusal, isAgentTool, withOwner } from "@nunio/delegation";
 import type { ConnectionCredentialKeys, SourceKeys } from "@nunio/keys";
-import { setNeedsReconnection } from "./access.js";
+import { setConnected, setNeedsReconnection } from "./access.js";
 import type { CatalogIntegration, ToolClass } from "./catalog.js";
 import { isGrantable } from "./catalog.js";
 import type { MailboxCheck, MailboxLogin } from "./email/mailbox.js";
@@ -491,24 +491,17 @@ export function createConnections({
           password: mailbox.password,
         }),
       );
-      const reconnected = await withOwner(db, p, async (tx) => {
-        const { count } = await tx.connection.updateMany({
-          // The mailbox it tested: never a Connection made since, after a Disconnect.
-          where: { id: stored.connectionId, integrationKey: EMAIL },
+      const reconnected = await withOwner(db, p, (tx) =>
+        // The mailbox it tested: never a Connection made since, after a Disconnect.
+        setConnected(tx, {
+          connectionId: stored.connectionId,
+          integrationKey: EMAIL,
+          sealed,
           data: {
-            state: "connected",
-            stateCause: null,
-            stateSince: new Date(),
             servers: { imap: { ...mailbox.imap }, smtp: { ...mailbox.smtp } },
           },
-        });
-        if (count !== 1) return false;
-        await tx.connectionCredential.update({
-          where: { connectionId: stored.connectionId },
-          data: { keyVersion: sealed.version, ciphertext: sealed.ciphertext },
-        });
-        return true;
-      });
+        }),
+      );
       return reconnected ? { ok: true } : { ok: false, reason: "gone" };
     },
 

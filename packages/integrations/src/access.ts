@@ -95,6 +95,49 @@ export async function setNeedsReconnection(
     await raiseForReconnection(tx, { connectionId, studentId }, at);
 }
 
+/**
+ * Reconnect: back to Connected with new credentials, keeping the Connection with its content key, Grants, folders and
+ * every Agent and Chat setting. False when the Connection is gone, as after a Disconnect meanwhile.
+ */
+export async function setConnected(
+  tx: Transaction,
+  {
+    connectionId,
+    integrationKey,
+    sealed,
+    data,
+  }: {
+    connectionId: string;
+    integrationKey: string;
+    sealed: { version: string; ciphertext: string };
+    /** What else the sign-in changed: the account's label and id, or Email's servers. */
+    data: {
+      accountLabel?: string;
+      accountId?: string | null;
+      servers?: {
+        imap: { host: string; port: number };
+        smtp: { host: string; port: number };
+      };
+    };
+  },
+): Promise<boolean> {
+  const { count } = await tx.connection.updateMany({
+    where: { id: connectionId, integrationKey },
+    data: {
+      ...data,
+      state: "connected",
+      stateCause: null,
+      stateSince: new Date(),
+    },
+  });
+  if (count !== 1) return false;
+  await tx.connectionCredential.update({
+    where: { connectionId },
+    data: { keyVersion: sealed.version, ciphertext: sealed.ciphertext },
+  });
+  return true;
+}
+
 /** Whether a stored expiry has passed. */
 const expired = (credential: OAuthCredential) =>
   credential.expiresAt !== null &&
@@ -115,10 +158,9 @@ function authenticate(
     params.set("client_secret", client.client_secret);
     return;
   }
-  const encode = (value: string) => encodeURIComponent(value);
   headers.set(
     "authorization",
-    `Basic ${btoa(`${encode(client.client_id)}:${encode(client.client_secret)}`)}`,
+    `Basic ${btoa(`${encodeURIComponent(client.client_id)}:${encodeURIComponent(client.client_secret)}`)}`,
   );
 }
 
@@ -212,14 +254,19 @@ export function connectionAccess(
       }),
     ) as OAuthCredential;
 
-  /** The Connection's server, if it is the student's, Connected, and through an offered MCP Integration. */
+  /**
+   * The Connection's server, if it is the student's, Connected, and through an offered MCP Integration. One that
+   * Needs reconnection says so, as when another call found it so meanwhile.
+   */
   async function load(tx: Transaction) {
     const row = await tx.connection.findFirst({
-      where: { id: connectionId, state: "connected" },
+      where: { id: connectionId },
       include: { integration: true },
     });
+    if (row?.state === "needs_reconnection") throw new NeedsReconnection();
     const integration = row?.integration;
     if (
+      row?.state !== "connected" ||
       integration?.kind !== "mcp" ||
       integration.status !== "offered" ||
       !integration.mcpUrl
@@ -241,12 +288,13 @@ export function connectionAccess(
       db,
       p,
       async (tx, studentId) => {
-        const server = await load(tx);
+        // The lock first: a refresh or Reconnect it waited for has committed by the time the Connection is read.
         const [row] = await tx.$queryRaw<
           { keyVersion: string; ciphertext: string }[]
         >`SELECT "keyVersion", "ciphertext" FROM "connection_credential"
           WHERE "connectionId" = ${connectionId} FOR UPDATE`;
         if (!row) throw new Unavailable();
+        const server = await load(tx);
         const credential = open(row);
         const current = { ...server, accessToken: credential.accessToken };
         if (

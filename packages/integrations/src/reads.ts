@@ -254,7 +254,7 @@ const lostConnection = (error: unknown) =>
   !(MCPClientError.isInstance(error) && error.statusCode !== undefined);
 
 /** What the model is told of a Connection found to need reconnection. */
-export const NEEDS_RECONNECTION_TEXT =
+const NEEDS_RECONNECTION_TEXT =
   "This Connection needs reconnection: the student must sign in to it again in nunio. Its tools are unavailable until then.";
 
 /** A read that found the Connection needs reconnection; it is marked so and never retried. */
