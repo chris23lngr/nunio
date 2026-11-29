@@ -123,6 +123,8 @@ let admin: PrismaClient;
 let app: ReturnType<typeof createApp>;
 /** What the app was built from, to build another one with a dependency swapped. */
 let appDeps: AppDeps;
+/** What the app's Chats are made of, to make them again with another step deadline or gate. */
+let chatDeps: Parameters<typeof createChats>[0];
 const sourceKeys = createSourceKeys({
   activeVersion: "test",
   masters: { test: randomBytes(32) },
@@ -537,7 +539,7 @@ beforeAll(async () => {
     facts,
     clock: { now: () => new Date() },
   });
-  const chats = createChats({
+  chatDeps = {
     db: prisma,
     keys,
     reader,
@@ -559,7 +561,8 @@ beforeAll(async () => {
       levels: (...args) => understanding.levels(...args),
     },
     startArtifactRun: (runId) => artifactWorkflows.start(runId),
-  });
+  };
+  const chats = createChats(chatDeps);
   agents = createAgents({
     db: prisma,
     schedules,
@@ -14629,6 +14632,17 @@ describe("a Chat reading through its Connections (#291)", () => {
         include: { approval: true },
       });
 
+    /** nunio's line ending an answer cut short after a write (ADR-0028). */
+    const cutShort =
+      "Die Antwort wurde hier abgebrochen. Was nunio bis dahin ausgeführt hat, steht oben.";
+
+    /** The saved answer a stream committed. */
+    const committedIn = (chunks: { type: string; data?: unknown }[]) => {
+      const committed = chunks.find((chunk) => chunk.type === "data-committed");
+      expect(committed).toBeDefined();
+      return committed!.data as { id: string; parts: Part[] };
+    };
+
     /** Sends the student's decisions on an answer's cards. */
     const decide = (
       headers: Record<string, string>,
@@ -14969,7 +14983,7 @@ describe("a Chat reading through its Connections (#291)", () => {
       expect(callsTo("notes.create_page")).toBe(before);
     });
 
-    it("never runs a step again once it sent a write, even when the provider rate-limits it", async () => {
+    it("never runs a step again once it sent a write, and saves the answer cut short with the write when the step fails (#298)", async () => {
       const before = callsTo("notes.create_page");
       const chat = await readingChat("lea-granted-no-retry");
       await setMode(chat.headers, "notes.create_page", "always_allowed");
@@ -15001,7 +15015,324 @@ describe("a Chat reading through its Connections (#291)", () => {
 
       expect(prompts).toHaveLength(1);
       expect(callsTo("notes.create_page") - before).toBe(1);
-      expect(chunks.map((chunk) => chunk.type)).toContain("error");
+      // The write went out, so the answer is saved with it, ending with nunio's line (ADR-0028).
+      expect(chunks.map((chunk) => chunk.type)).not.toContain("error");
+      const committed = committedIn(chunks);
+      expect(
+        committed.parts.filter((part) => part.type === "tool-integrationWrite"),
+      ).toEqual([
+        expect.objectContaining({
+          input: pageTitled("Woche 1"),
+          output: expect.objectContaining({ outcome: "done" }),
+        }),
+      ]);
+      expect(committed.parts.at(-1)).toEqual({ type: "text", text: cutShort });
+      // Asked again, the model is told what was written, so it doesn't write it twice unseen.
+      await askInChat(chat.headers, chat.chatId, "Und jetzt?");
+      expect(JSON.stringify(prompts.at(-1))).toContain(
+        'You performed \\"Seite anlegen\\" in Testnotizen without asking',
+      );
+    });
+
+    describe("a turn that wrote runs to its end (#298)", () => {
+      /** Sends a question to the stream route of `on`, as the web does. */
+      const send = (
+        on: { request: typeof app.request },
+        chat: { headers: Record<string, string>; chatId: string },
+        init: RequestInit = {},
+      ) =>
+        on.request(`${apiOrigin}/api/me/chats/${chat.chatId}/messages/stream`, {
+          method: "POST",
+          headers: chat.headers,
+          body: JSON.stringify({ id: randomUUID(), text: "Lege sie an." }),
+          ...init,
+        });
+
+      /** The app with a gate whose 60 s for a write pass only when the test says, as a faked clock. */
+      function withWriteClock() {
+        const timeouts: AbortController[] = [];
+        const gate = createDelegation({
+          db: prisma,
+          aiEnabled: () => true,
+          clock: {
+            now: () => new Date(),
+            timeout: () => {
+              const timeout = new AbortController();
+              timeouts.push(timeout);
+              return timeout.signal;
+            },
+          },
+          executors: {
+            plan: createPlanExecutor({ db: prisma }),
+            integration: createIntegrationExecutor({
+              db: prisma,
+              credentials: () => connectionCredentials,
+              fakes: true,
+            }),
+          },
+          actionArgs: createActionArgs({ keys: sourceKeys }),
+          planRules,
+        });
+        return {
+          timed: createApp({
+            ...appDeps,
+            delegation: gate,
+            chats: createChats({ ...chatDeps, delegation: gate }),
+          }),
+          /** The gate's 60 s pass for every write it is waiting on. */
+          elapse: () => {
+            for (const timeout of timeouts.splice(0)) timeout.abort();
+          },
+        };
+      }
+
+      /** The Chat's Unconfirmed writes, as its composer asks about them. */
+      const unconfirmedIn = async (chat: {
+        headers: Record<string, string>;
+        chatId: string;
+      }) =>
+        (
+          (await (
+            await app.request(`${apiOrigin}/api/me/chats/${chat.chatId}`, {
+              headers: chat.headers,
+            })
+          ).json()) as { unconfirmed: unknown[] }
+        ).unconfirmed;
+
+      const resolve = (
+        headers: Record<string, string>,
+        actionId: string,
+        resolution: "happened" | "did_not_happen",
+      ) =>
+        app.request(`${apiOrigin}/api/me/actions/${actionId}/resolve`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ resolution }),
+        });
+
+      it("waits on two slow granted writes past a step's own time, which they don't use up", async () => {
+        // A step has 2 s of its own here; the two writes take 3 s between them.
+        const quick = createApp({
+          ...appDeps,
+          chats: createChats({ ...chatDeps, stepTimeoutMs: 2_000 }),
+        });
+        const chat = await readingChat("lea-granted-slow");
+        await setMode(chat.headers, "notes.create_page", "always_allowed");
+        fake.script(
+          "notes.create_page",
+          { kind: "delay", ms: 1_500 },
+          { kind: "delay", ms: 1_500 },
+        );
+        steps.push(
+          [
+            ...calls("testnotizen__notes_create_page", pageTitled("Woche 1")),
+            ...calls("testnotizen__notes_create_page", pageTitled("Woche 2")),
+          ],
+          says("Beide Seiten sind angelegt."),
+        );
+
+        const committed = committedIn(await sseChunks(await send(quick, chat)));
+
+        expect(
+          committed.parts
+            .filter((part) => part.type === "tool-integrationWrite")
+            .map((part) => (part.output as { outcome: string }).outcome),
+        ).toEqual(["done", "done"]);
+        expect(committed.parts.at(-1)).toEqual({
+          type: "text",
+          text: "Beide Seiten sind angelegt.",
+        });
+      });
+
+      it("saves the turn with the write's outcome and its later steps once its client went away after the write", async () => {
+        const chat = await readingChat("lea-granted-gone");
+        await setMode(chat.headers, "notes.create_page", "always_allowed");
+        const before = callsTo("notes.create_page");
+        fake.script("notes.create_page", { kind: "delay", ms: 1_000 });
+        steps.push(
+          calls("testnotizen__notes_create_page", pageTitled("Woche 1")),
+          says("Die Seite ist angelegt."),
+        );
+        const tab = new AbortController();
+
+        const response = await send(app, chat, { signal: tab.signal });
+        await expect
+          .poll(() => callsTo("notes.create_page") - before, {
+            timeout: 10_000,
+          })
+          .toBe(1);
+        // The student closes the tab while the write is out.
+        tab.abort();
+        await response.body?.cancel().catch(() => {});
+
+        await expect
+          .poll(
+            () =>
+              admin.chatMessage.count({
+                where: { chatId: chat.chatId, role: "assistant" },
+              }),
+            { timeout: 15_000 },
+          )
+          .toBe(1);
+        const shown = (await (
+          await app.request(`${apiOrigin}/api/me/chats/${chat.chatId}`, {
+            headers: chat.headers,
+          })
+        ).json()) as { messages: { role: string; parts: Part[] }[] };
+        const answer = shown.messages.find((m) => m.role === "assistant")!;
+        expect(answer.parts).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              type: "tool-integrationWrite",
+              input: pageTitled("Woche 1"),
+              output: expect.objectContaining({ outcome: "done" }),
+            }),
+            { type: "text", text: "Die Seite ist angelegt." },
+          ]),
+        );
+        expect(callsTo("notes.create_page") - before).toBe(1);
+      });
+
+      it("makes a granted write the service never answers Unconfirmed after the gate's 60 s, refuses the turn's next write, and asks about it until resolved as happened", async () => {
+        const { timed, elapse } = withWriteClock();
+        const chat = await readingChat("lea-granted-unconfirmed");
+        await setMode(chat.headers, "notes.create_page", "always_allowed");
+        const before = callsTo("notes.create_page");
+        fake.script("notes.create_page", { kind: "hang" });
+        steps.push(
+          [
+            ...calls("testnotizen__notes_create_page", pageTitled("Woche 1")),
+            ...calls("testnotizen__notes_create_page", pageTitled("Woche 1")),
+          ],
+          says("Bitte prüfe es in Testnotizen."),
+        );
+        prompts.length = 0;
+
+        const asking = Promise.resolve(send(timed, chat)).then(sseChunks);
+        await expect
+          .poll(() => callsTo("notes.create_page") - before, {
+            timeout: 10_000,
+          })
+          .toBe(1);
+        elapse();
+        const committed = committedIn(await asking);
+
+        // Sent once, never again: the second call is refused, not retried.
+        expect(callsTo("notes.create_page") - before).toBe(1);
+        expect(
+          committed.parts
+            .filter((part) => part.type === "tool-integrationWrite")
+            .map((part) => (part.output as { outcome: string }).outcome),
+        ).toEqual(["unconfirmed", "refused"]);
+        const told = toolResults(prompts[1]);
+        expect(told[0]).toContain("could not confirm that it took effect");
+        expect(told[1]).toContain(
+          "an earlier write in this answer could not be confirmed",
+        );
+        const actions = await actionsOf(chat.chatId, committed.id);
+        expect(actions.map((a) => [a.status, a.refusal])).toEqual([
+          ["unconfirmed", null],
+          ["refused", "unconfirmed"],
+        ]);
+        expect(await unconfirmedIn(chat)).toEqual([
+          {
+            actionId: actions[0]!.id,
+            integration: {
+              key: "testnotizen",
+              name: "Testnotizen",
+              logo: "/integrations/testnotizen.svg",
+            },
+            tool: {
+              name: "notes.create_page",
+              label: "Seite anlegen",
+              headlineArgument: "title",
+            },
+            arguments: pageTitled("Woche 1"),
+          },
+        ]);
+
+        expect(
+          (await resolve(chat.headers, actions[0]!.id, "happened")).status,
+        ).toBe(200);
+
+        expect(
+          (
+            await admin.action.findUniqueOrThrow({
+              where: { id: actions[0]!.id },
+            })
+          ).status,
+        ).toBe("done");
+        expect(await unconfirmedIn(chat)).toEqual([]);
+      });
+
+      it("makes an approved write the service never answers Unconfirmed, refuses the batch's next one, and resolves it as not happened", async () => {
+        const { timed, elapse } = withWriteClock();
+        const chat = await readingChat("lea-asked-unconfirmed");
+        const { parts } = await askToWrite(
+          chat,
+          ["testnotizen__notes_create_page", pageTitled("Woche 1")],
+          ["testnotizen__notes_create_page", pageTitled("Woche 2")],
+        );
+        const cards = parts.filter(
+          (part) => part.type === "tool-integrationCall",
+        );
+        expect(cards).toHaveLength(2);
+        const before = callsTo("notes.create_page");
+        fake.script("notes.create_page", { kind: "hang" });
+        prompts.length = 0;
+
+        const deciding = Promise.resolve(
+          timed.request(
+            `${apiOrigin}/api/me/chats/${chat.chatId}/messages/stream`,
+            {
+              method: "POST",
+              headers: chat.headers,
+              body: JSON.stringify({
+                decisions: cards.map((card) => ({
+                  approvalId: card.approvalId,
+                  decision: "approve",
+                  fingerprint: card.action!.fingerprint,
+                })),
+              }),
+            },
+          ),
+        ).then(sseChunks);
+        await expect
+          .poll(() => callsTo("notes.create_page") - before, {
+            timeout: 10_000,
+          })
+          .toBe(1);
+        elapse();
+        const chunks = await deciding;
+
+        expect(chunks.map((chunk) => chunk.type)).toContain("data-committed");
+        expect(callsTo("notes.create_page") - before).toBe(1);
+        const [first, second] = await Promise.all(
+          cards.map((card) =>
+            admin.action.findUniqueOrThrow({ where: { id: card.action!.id } }),
+          ),
+        );
+        expect([first!.status, second!.status, second!.refusal]).toEqual([
+          "unconfirmed",
+          "refused",
+          "unconfirmed",
+        ]);
+        const told = toolResults(prompts[0]);
+        expect(told[0]).toContain("could not confirm that it took effect");
+        expect(told[1]).toContain(
+          "an earlier write in this answer could not be confirmed",
+        );
+
+        expect(
+          (await resolve(chat.headers, first!.id, "did_not_happen")).status,
+        ).toBe(200);
+
+        expect(
+          (await admin.action.findUniqueOrThrow({ where: { id: first!.id } }))
+            .status,
+        ).toBe("failed");
+        expect(await unconfirmedIn(chat)).toEqual([]);
+      });
     });
   });
 });
