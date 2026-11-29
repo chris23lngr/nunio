@@ -322,15 +322,17 @@ export function ChatScreen({
         messageId: undefined,
         body: {
           model,
-          decisions: decided.proposals.map((proposal) =>
-            decisions[proposal.approvalId] === "approve"
-              ? {
+          decisions: decided.proposals.map((proposal) => {
+            const decision = decisions[proposal.approvalId];
+            return decision === "deny"
+              ? { approvalId: proposal.approvalId, decision: "deny" }
+              : {
                   approvalId: proposal.approvalId,
                   decision: "approve",
                   fingerprint: proposal.action!.fingerprint,
-                }
-              : { approvalId: proposal.approvalId, decision: "deny" },
-          ),
+                  ...(decision === "grant" && { grant: true }),
+                };
+          }),
         },
       });
       // The API decides before it answers, so the decisions have arrived.

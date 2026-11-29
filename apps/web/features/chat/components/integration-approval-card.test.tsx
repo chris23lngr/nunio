@@ -2,11 +2,13 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import type { IntegrationProposal } from "../api/chat-queries";
+import type { Decision } from "../proposal-queue";
 import { IntegrationApprovalCard } from "./integration-approval-card";
 
 const proposal = (
   args: Record<string, unknown>,
   headlineArgument: string | null = "title",
+  grantable = true,
 ): IntegrationProposal => ({
   type: "tool-integrationCall",
   toolCallId: "call-1",
@@ -17,7 +19,12 @@ const proposal = (
     name: "Testnotizen",
     logo: "/integrations/testnotizen.svg",
   },
-  tool: { name: "notes.create_page", label: "Seite anlegen", headlineArgument },
+  tool: {
+    name: "notes.create_page",
+    label: "Seite anlegen",
+    headlineArgument,
+    grantable,
+  },
   action: {
     id: "action-1",
     fingerprint: "fingerprint-1",
@@ -29,11 +36,12 @@ const proposal = (
 });
 const ask = (
   args: Record<string, unknown>,
-  onDecide: (decision: "approve" | "deny") => void = () => {},
+  onDecide: (decision: Decision) => void = () => {},
+  grantable = true,
 ) =>
   render(
     <IntegrationApprovalCard
-      proposal={proposal(args)}
+      proposal={proposal(args, "title", grantable)}
       position={{ index: 0, total: 1 }}
       busy={false}
       onDecide={onDecide}
@@ -105,4 +113,28 @@ test("Ablehnen declines and Annehmen approves, as on the proposal card", async (
   await userEvent.click(screen.getByRole("button", { name: "Annehmen" }));
 
   expect(onDecide.mock.calls).toEqual([["deny"], ["approve"]]);
+});
+
+const always = () =>
+  screen.queryByRole("checkbox", {
+    name: /^„Seite anlegen“ künftig immer erlauben\s*gilt für alle Chats und Agents$/,
+  });
+
+test("a grantable write offers „künftig immer erlauben“, which approves it and sets Immer erlaubt", async () => {
+  const onDecide = vi.fn();
+  ask({ title: "Woche 3" }, onDecide);
+
+  const checkbox = always()!;
+  expect(checkbox.getAttribute("aria-checked")).toBe("false");
+  await userEvent.click(checkbox);
+  await userEvent.click(screen.getByRole("button", { name: "Annehmen" }));
+
+  expect(onDecide.mock.calls).toEqual([["grant"]]);
+});
+
+test("a write that is never grantable offers no „künftig immer erlauben“", () => {
+  ask({ title: "Woche 3" }, () => {}, false);
+
+  expect(always()).toBeNull();
+  expect(screen.queryByRole("checkbox")).toBeNull();
 });

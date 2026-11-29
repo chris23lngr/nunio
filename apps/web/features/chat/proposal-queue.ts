@@ -4,8 +4,8 @@ import type {
   SavedProposal,
 } from "./api/chat-queries";
 
-/** The student's decision on one proposal's card. */
-export type Decision = "approve" | "deny";
+/** The student's decision on one proposal's card; `grant` approves and sets the write tool to Immer erlaubt. */
+export type Decision = "approve" | "grant" | "deny";
 
 /** One answer's proposals still waiting for the student, decided together (a batch). */
 export type Batch = { answerId: string; proposals: SavedProposal[] };

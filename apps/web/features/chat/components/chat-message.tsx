@@ -15,7 +15,11 @@ import type { ChatUIMessage } from "../api/chat-queries";
 import { messageText } from "../api/chat-queries";
 import { ArtifactCard } from "./artifact-card";
 import { MessageActions } from "./message-actions";
-import { IntegrationWriteOutcome, ProposalOutcome } from "./proposal-outcome";
+import {
+  GrantedWriteOutcome,
+  IntegrationWriteOutcome,
+  ProposalOutcome,
+} from "./proposal-outcome";
 import type { ToolPart } from "./tool-steps";
 import { ToolSteps } from "./tool-steps";
 
@@ -127,6 +131,22 @@ export const ChatMessage = memo(function ChatMessage({
                 kind={part.output.kind}
                 artifactId={part.output.artifactId}
                 artifact={saved.artifacts[part.toolCallId] ?? null}
+              />
+            ) : null,
+          )}
+        {!student &&
+          !withdrawn &&
+          steps.map((part) =>
+            part.type === "tool-integrationWrite" &&
+            part.state === "output-available" ? (
+              <GrantedWriteOutcome
+                key={part.toolCallId}
+                write={{
+                  type: part.type,
+                  toolCallId: part.toolCallId,
+                  input: part.input,
+                  output: part.output,
+                }}
               />
             ) : null,
           )}

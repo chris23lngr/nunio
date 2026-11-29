@@ -1,7 +1,15 @@
 import { render, screen } from "@testing-library/react";
 import { expect, test } from "vitest";
-import type { IntegrationProposal, PlanProposal } from "../api/chat-queries";
-import { IntegrationWriteOutcome, ProposalOutcome } from "./proposal-outcome";
+import type {
+  GrantedWrite,
+  IntegrationProposal,
+  PlanProposal,
+} from "../api/chat-queries";
+import {
+  GrantedWriteOutcome,
+  IntegrationWriteOutcome,
+  ProposalOutcome,
+} from "./proposal-outcome";
 
 type Action = NonNullable<PlanProposal["action"]>;
 /** An instant at `hour` o'clock on `day` November 2026, in whatever zone the tests run. */
@@ -152,6 +160,7 @@ const write = (
     name: "notes.create_page",
     label: "Seite anlegen",
     headlineArgument: "title",
+    grantable: true,
   },
   action: action && {
     id: "action-1",
@@ -188,3 +197,48 @@ test("an Integration write that could not be asked says so", () => {
     screen.getByText("Diese Freigabe konnte nicht gestellt werden"),
   ).toBeTruthy();
 });
+
+const granted = (outcome: GrantedWrite["output"]["outcome"]): GrantedWrite => ({
+  type: "tool-integrationWrite",
+  toolCallId: "call-1",
+  input: { content: "Eigenwerte", title: "Woche 3" },
+  output: {
+    integration: {
+      key: "testnotizen",
+      name: "Testnotizen",
+      logo: "/integrations/testnotizen.svg",
+    },
+    tool: {
+      name: "notes.create_page",
+      label: "Seite anlegen",
+      headlineArgument: "title",
+    },
+    granted: true,
+    outcome,
+  },
+});
+
+test("a write taken without asking reads „ohne Nachfrage (Immer erlaubt)“ with every argument, headline first", () => {
+  const { container } = render(<GrantedWriteOutcome write={granted("done")} />);
+
+  screen.getByText("Seite anlegen");
+  screen.getByText("Testnotizen · ohne Nachfrage (Immer erlaubt)");
+  screen.getByText("Erledigt");
+  expect(
+    [...container.querySelectorAll("dt")].map((term) => term.textContent),
+  ).toEqual(["title", "content"]);
+  expect(screen.getByText("Eigenwerte").tagName).toBe("DD");
+});
+
+test.each([
+  ["failed", "Nicht passiert"],
+  ["unconfirmed", "Nicht bestätigt"],
+  ["refused", "Nicht möglich"],
+] as const)(
+  "a write taken without asking that %s reads %s",
+  (outcome, label) => {
+    render(<GrantedWriteOutcome write={granted(outcome)} />);
+
+    screen.getByText(label);
+  },
+);
