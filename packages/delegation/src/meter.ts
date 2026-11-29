@@ -61,6 +61,14 @@ export interface Delegation {
     p: Principal,
     req: { key: string; intent: ActionIntent },
   ): Promise<ActionOutcome>;
+  /**
+   * Performs an Integration Action only on its Connection's Grant; when the gate would ask or refuse instead, nothing
+   * is recorded and it answers null.
+   */
+  performGranted(
+    p: Principal,
+    req: { key: string; intent: ActionIntent },
+  ): Promise<ActionOutcome | null>;
   /** The student's answer to a request for Approval, or their resolution of an Unconfirmed Action. Never dispatches. */
   decide(
     student: Principal,

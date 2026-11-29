@@ -75,6 +75,11 @@ export const runCaps = {
   notices: 1,
   briefings: 1,
 } as const;
+/**
+ * A Chat turn makes at most this many Integration writes on a Connection's Grant; later ones are asked. One dispatched
+ * counts whatever became of it; one the student approved does not.
+ */
+export const maxGrantedWrites = 3;
 /** At most this many of an Agent's Approvals are open at once, across its Runs (ADR-0026); past it, `open_approvals_cap`. */
 export const maxOpenApprovals = 5;
 
@@ -122,6 +127,10 @@ export interface Snapshot<K extends Kind = Kind> {
   runUse: RunUse | null;
   /** Whether a Run asked for it, rather than a Chat; read for Integration Actions, which a Chat-only tool limits. */
   inRun?: boolean;
+  /** For a new Integration Action in a Chat, the Connection's Grant for its tool (Immer erlaubt); null without one. */
+  connectionGrant?: { id: string } | null;
+  /** The Integration writes the Chat turn already dispatched on a Grant. */
+  grantedWrites?: number;
 }
 
 export type Decision =
@@ -171,12 +180,17 @@ export function decideAction<K extends Kind>(s: Snapshot<K>): Decision {
   return approved ?? { outcome: "await_approval" };
 }
 
+/** Whether a Connection's Grant may cover a tool: only a plain write, never an always-asked or Chat-only one (#260). */
+export const isGrantableTool = (tool: { class: string; chatOnly: boolean }) =>
+  tool.class === "write" && !tool.chatOnly;
+
 /**
  * An Integration Action (#280): never for a Paused or Ended Agent or a Run that ended, only on a Connected Connection,
  * only for a write tool nunio offers now under the pin the call was made under (#262), never a Chat-only one in a
- * Run; then on a matching Approval, or it asks. A tool reclassified since still honours a matching Approval; one
- * re-reviewed under a new pin no longer matches it, since the fingerprint holds the current pin. Grants, caps,
- * per-Agent tool on/off and taint come with their own tickets.
+ * Run; then on a matching Approval, or in a Chat on the Connection's Grant while the turn has granted writes left, or
+ * it asks. A write asked before the Grant keeps waiting for its Approval (#260). A tool reclassified since still
+ * honours a matching Approval; one re-reviewed under a new pin no longer matches it, since the fingerprint holds the
+ * current pin. A Run's Grants, caps, per-Agent tool on/off and taint come with their own tickets.
  */
 function decideIntegration(s: Snapshot<"integration.call">): Decision {
   const { agent } = s;
@@ -194,7 +208,17 @@ function decideIntegration(s: Snapshot<"integration.call">): Decision {
   // A new call made against a definition nunio no longer has reviewed; an asked one goes by its fingerprint.
   if (!s.approval && s.intent.args.pinHash !== tool.definitionHash)
     return refuse("tool_unavailable");
-  return answered(s) ?? { outcome: "await_approval" };
+  const approved = answered(s);
+  if (approved || s.approval) return approved ?? { outcome: "await_approval" };
+  const grant = s.connectionGrant;
+  if (
+    grant &&
+    !s.inRun &&
+    isGrantableTool(tool) &&
+    (s.grantedWrites ?? maxGrantedWrites) < maxGrantedWrites
+  )
+    return { outcome: "dispatch", authority: { grantId: grant.id } };
+  return { outcome: "await_approval" };
 }
 
 const dayMs = 24 * 60 * 60_000;
