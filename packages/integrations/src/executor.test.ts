@@ -15,7 +15,7 @@ import {
   createIntegrationExecutor,
   guardedSend,
 } from "./executor.js";
-import { tokenFrom } from "./testing/access-token.js";
+import { fixedAccess, tokenFrom } from "./testing/access-token.js";
 import { testCertificate } from "./testing/certificate.js";
 import type { FakeMcpServer, McpFault } from "./testing.js";
 import { seedIntegrationCatalog, startFakeMcpServer } from "./testing.js";
@@ -40,13 +40,20 @@ const callsTo = (tool: string) =>
 async function write(faults: McpFault[] = [], ms = 10_000) {
   if (faults.length) fake.script("notes.create_page", ...faults);
   const before = callsTo("notes.create_page");
-  const result = await callMcpWrite(
-    async () => ({ mcpUrl: fake.mcpUrl, transport: "http", accessToken }),
-    "notes.create_page",
-    page,
-    { fakes: true, signal: AbortSignal.timeout(ms) },
-  );
-  return { result, calls: callsTo("notes.create_page") - before };
+  const access = fixedAccess(async () => ({
+    mcpUrl: fake.mcpUrl,
+    transport: "http",
+    accessToken,
+  }));
+  const result = await callMcpWrite(access, "notes.create_page", page, {
+    fakes: true,
+    signal: AbortSignal.timeout(ms),
+  });
+  return {
+    result,
+    calls: callsTo("notes.create_page") - before,
+    refusals: access.refusals,
+  };
 }
 
 describe("an Integration write", () => {
@@ -88,7 +95,7 @@ describe("an Integration write", () => {
     },
   );
 
-  it("fails on a 4xx, and on a 401 or 403 as needing reconnection", async () => {
+  it("fails on a 4xx, and as needing reconnection on a 401 that survives a refresh or a 403 insufficient_scope", async () => {
     expect((await write([{ kind: "http", status: 400 }])).result).toEqual({
       status: "rejected",
       detail: "service_error",
@@ -97,12 +104,32 @@ describe("an Integration write", () => {
     expect(
       (await write([{ kind: "http", status: 429, retryAfter: 1 }])).result,
     ).toMatchObject({ status: "rejected", detail: "service_error" });
-    expect((await write([{ kind: "http", status: 401 }])).result).toMatchObject(
-      { status: "rejected", detail: "needs_reconnection" },
-    );
-    expect((await write([{ kind: "http", status: 403 }])).result).toMatchObject(
-      { status: "rejected", detail: "needs_reconnection" },
-    );
+    const twice = await write([
+      { kind: "http", status: 401 },
+      { kind: "http", status: 401 },
+    ]);
+    expect(twice.result).toMatchObject({
+      status: "rejected",
+      detail: "needs_reconnection",
+    });
+    expect(twice.refusals).toEqual(["unauthorized"]);
+    const scope = await write([{ kind: "http", status: 403 }]);
+    expect(scope.result).toMatchObject({
+      status: "rejected",
+      detail: "needs_reconnection",
+    });
+    expect(scope.refusals).toEqual(["insufficient_scope"]);
+  });
+
+  it("refreshes once after a 401, which applied nothing, and writes with the new token", async () => {
+    const { result, calls, refusals } = await write([
+      { kind: "http", status: 401 },
+    ]);
+
+    expect(result).toMatchObject({ status: "done" });
+    // The refused call and the one after the refresh.
+    expect(calls).toBe(2);
+    expect(refusals).toEqual([]);
   });
 
   it("is ambiguous on a 5xx, which may have been applied, and never retries", async () => {
@@ -136,11 +163,11 @@ describe("an Integration write", () => {
     });
 
     const result = await callMcpWrite(
-      async () => ({
+      fixedAccess(async () => ({
         mcpUrl: `http://127.0.0.1:${closed}/mcp`,
         transport: "http",
         accessToken,
-      }),
+      })),
       "notes.create_page",
       page,
       { fakes: true, signal: AbortSignal.timeout(10_000) },
@@ -153,9 +180,9 @@ describe("an Integration write", () => {
     const before = fake.calls.length;
 
     const result = await callMcpWrite(
-      async () => {
+      fixedAccess(async () => {
         throw new Error("no such Connection");
-      },
+      }),
       "notes.create_page",
       page,
       { fakes: true, signal: AbortSignal.timeout(10_000) },
@@ -237,11 +264,11 @@ describe("a write that gets no answer", () => {
       secure.script("notes.create_page", { kind: "hang" });
 
       const result = await callMcpWrite(
-        async () => ({
+        fixedAccess(async () => ({
           mcpUrl: secure.mcpUrl,
           transport: "http",
           accessToken: token,
-        }),
+        })),
         "notes.create_page",
         page,
         {
@@ -300,11 +327,11 @@ describe("a write that gets no answer", () => {
     try {
       const port = (server.address() as AddressInfo).port;
       const result = await callMcpWrite(
-        async () => ({
+        fixedAccess(async () => ({
           mcpUrl: `http://127.0.0.1:${port}/mcp`,
           transport: "http",
           accessToken,
-        }),
+        })),
         "notes.create_page",
         page,
         {
@@ -432,7 +459,7 @@ describe("the integration executor", () => {
     });
   });
 
-  it("sends nothing on a Connection that Needs reconnection", async () => {
+  it("sends nothing on a Connection that Needs reconnection, and fails as needing reconnection", async () => {
     const c = await connection("needs_reconnection");
     const before = fake.calls.length;
 
@@ -441,7 +468,10 @@ describe("the integration executor", () => {
       c,
     );
 
-    expect(result).toMatchObject({ status: "rejected", detail: "not_sent" });
+    expect(result).toMatchObject({
+      status: "rejected",
+      detail: "needs_reconnection",
+    });
     expect(fake.calls.length).toBe(before);
   });
 

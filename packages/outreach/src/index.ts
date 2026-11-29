@@ -22,7 +22,7 @@ export {
   UnknownInterventionError,
   UnknownNoticeError,
 } from "./outreach.js";
-export { raiseForEndedRun } from "./raise.js";
+export { raiseForEndedRun, raiseForReconnection } from "./raise.js";
 export {
   createOutreachSender,
   type Mailer,

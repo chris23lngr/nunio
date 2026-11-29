@@ -4,8 +4,16 @@ import { expect, test } from "vitest";
 import type { ConnectionOption } from "./connection-selector";
 import { ConnectionSelector } from "./connection-selector";
 
-const email: ConnectionOption = { key: "email", name: "E-Mail" };
-const notes: ConnectionOption = { key: "testnotizen", name: "Testnotizen" };
+const email: ConnectionOption = {
+  key: "email",
+  name: "E-Mail",
+  state: "connected",
+};
+const notes: ConnectionOption = {
+  key: "testnotizen",
+  name: "Testnotizen",
+  state: "connected",
+};
 
 function mount(props: Partial<Parameters<typeof ConnectionSelector>[0]> = {}) {
   const toggled: string[] = [];
@@ -94,4 +102,35 @@ test("the popover shows why a change didn't save", async () => {
   expect((await screen.findByRole("alert")).textContent).toBe(
     "Die Verbindungen konnten nicht gespeichert werden.",
   );
+});
+
+test("a Connection that Needs reconnection shows Neu verbinden nötig with Anmelden instead of a switch, and stays selected", async () => {
+  const user = userEvent.setup();
+  const toggled = mount({
+    connections: [email, { ...notes, state: "needs_reconnection" }],
+    selected: ["testnotizen"],
+  });
+  // Still selected: the chip names it.
+  await user.click(
+    screen.getByRole("button", {
+      name: "Verbindungen, eingeschaltet: Testnotizen",
+    }),
+  );
+
+  const group = await screen.findByRole("group", {
+    name: "Verbindungen in diesem Chat",
+  });
+  expect(
+    within(group)
+      .getAllByRole("menuitemcheckbox")
+      .map((row) => row.textContent),
+  ).toEqual(["E-Mail"]);
+  const reconnect = within(group).getByRole("menuitem", {
+    name: /Testnotizen/,
+  });
+  expect(reconnect.textContent).toBe("TestnotizenNeu verbinden nötigAnmelden");
+  expect(reconnect.getAttribute("href")).toBe(
+    "/settings/connections/testnotizen",
+  );
+  expect(toggled).toEqual([]);
 });

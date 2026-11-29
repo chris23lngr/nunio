@@ -38,6 +38,7 @@ export function headingOf({
   shortMinutes,
   run,
 }: Intervention) {
+  if (kind === "reconnect") return `${title} neu verbinden`;
   if (kind === "run_approvals")
     return run?.openApprovals
       ? `${title} braucht deine Freigabe (${run.openApprovals})`
@@ -59,6 +60,7 @@ export const kindAs = {
   disagreement: "Widerspruch",
   approval_expired: "Freigabe",
   unconfirmed: "Nicht bestätigt",
+  reconnect: "Verbindung",
 } as const;
 
 export const closedAs = {

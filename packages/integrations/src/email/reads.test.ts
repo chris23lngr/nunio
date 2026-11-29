@@ -68,6 +68,40 @@ function readsOf(
 
 const signal = new AbortController().signal;
 
+describe("a mailbox that refuses the stored login", () => {
+  it("fails the read as needing reconnection, tells the Connection once, and never retries", async () => {
+    const account = await mailbox();
+    let told = 0;
+    const reads = openEmailReads(
+      async () => ({
+        username: account.address,
+        password: "geändert",
+        imap: { host: "mail.uni.test", port: mail.imap.implicitTls.port },
+        folders: ["INBOX"],
+      }),
+      {
+        fakes: true,
+        lookup,
+        timeoutMs: READ_TIMEOUT_MS,
+        refused: async (used) => {
+          expect(used.password).toBe("geändert");
+          told += 1;
+        },
+      },
+    );
+
+    const read = await reads.read("email.search", {}, { signal });
+    await reads.close();
+
+    expect(read).toEqual({
+      outcome: "failed",
+      text: "This Connection needs reconnection: the student must sign in to it again in nunio. Its tools are unavailable until then.",
+      needsReconnection: true,
+    });
+    expect(told).toBe(1);
+  });
+});
+
 /** The text between a result's fence lines, and whether it was marked truncated. */
 function unfenced(result: ReadResult) {
   const lines = result.text.split("\n");

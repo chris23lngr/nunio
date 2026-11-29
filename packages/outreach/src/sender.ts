@@ -131,6 +131,12 @@ export function createOutreachSender({
         actions: [...expired, ...unconfirmed],
         pausedForCourses,
         runsAwaitingApproval: await runsAwaitingApproval(tx, at),
+        connectionsNeedingReconnection: (
+          await tx.connection.findMany({
+            where: { state: "needs_reconnection" },
+            select: { id: true },
+          })
+        ).map((c) => c.id),
       });
       const liveKeys = new Set(live.map((r) => r.dedupeKey));
       const currentKeys = new Set(current.map(keyOf));

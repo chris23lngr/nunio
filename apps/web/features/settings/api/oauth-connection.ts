@@ -34,3 +34,26 @@ export function oauthStartMutation(
     },
   });
 }
+
+/** Starts reconnecting an OAuth Connection: the vendor's sign-in page, on the same Connection. */
+export function oauthReconnectMutation(
+  apiOrigin: string,
+  integration: { key: string; name: string },
+) {
+  return mutationOptions({
+    mutationFn: async () => {
+      const result = await createApiClient(apiOrigin).POST(
+        "/api/me/connections/{integrationKey}/oauth/reconnect",
+        { params: { path: { integrationKey: integration.key } } },
+      );
+      if (result.data) return result.data.authorizationUrl;
+      const { status } = result.response;
+      throw new ApiError(
+        status,
+        status === 404
+          ? "Diese Verbindung gibt es nicht mehr."
+          : `nunio konnte die Anmeldung bei ${integration.name} nicht starten. Bitte versuche es später erneut.`,
+      );
+    },
+  });
+}

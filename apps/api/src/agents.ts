@@ -395,6 +395,12 @@ const VerlaufEntrySchema = z
         .describe(
           "Each tool it called in the step, in the order it first did.",
         ),
+      needsReconnection: z
+        .boolean()
+        .describe(
+          "The Connection was found to Need reconnection, by a read or because the step left its tools out: " +
+            "Neu verbinden nötig. Shown once per Run.",
+        ),
     }),
     z.object({
       type: z.literal("action"),

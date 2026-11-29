@@ -95,3 +95,25 @@ export function emailConnectMutation(apiOrigin: string) {
     },
   });
 }
+
+type ReconnectRoute = paths["/api/me/connections/email/reconnect"]["post"];
+
+/** Reconnects Email with a new password, or new hosts: tested again as at connect, every setting kept. */
+export function emailReconnectMutation(apiOrigin: string) {
+  return mutationOptions({
+    mutationFn: async (login: Json<ReconnectRoute["requestBody"]>) => {
+      const result = await createApiClient(apiOrigin).POST(
+        "/api/me/connections/email/reconnect",
+        { body: login },
+      );
+      if (result.data) return;
+      throw refusedWith(
+        result.response.status,
+        result.error,
+        result.response.status === 404
+          ? "Diese Verbindung gibt es nicht mehr."
+          : "Die Anmeldung konnte nicht gespeichert werden. Bitte versuche es erneut.",
+      );
+    },
+  });
+}

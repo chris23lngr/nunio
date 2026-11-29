@@ -14,6 +14,7 @@ import type {
   MessageStructureObject,
   SearchObject,
 } from "imapflow";
+import { NEEDS_RECONNECTION_TEXT } from "../access.js";
 import type { ReadResult, ReadSession } from "../reads.js";
 import { READ_RESULT_MAX_CHARACTERS, shapeText } from "../shape.js";
 import { defaultFolder, readableFolders } from "./folders.js";
@@ -246,7 +247,17 @@ const commandRefused = (error: unknown) => {
   return status === "NO" || status === "BAD";
 };
 
-/** Whether an IMAP failure is the server refusing the login, which no retry fixes. */
+/**
+ * The server refused the login of `mailbox`, which no retry fixes. imapflow marks it `authenticationFailed`; it is
+ * also a tagged NO, so it must be told apart before a refused command is.
+ */
+class LoginRefused extends Error {
+  constructor(readonly mailbox: ReadableMailbox) {
+    super("The mailbox refused the login");
+    this.name = "LoginRefused";
+  }
+}
+
 const loginRefused = (error: unknown) =>
   (error as { authenticationFailed?: boolean } | null)?.authenticationFailed ===
   true;
@@ -264,11 +275,14 @@ export function openEmailReads(
     lookup,
     timeoutMs,
     logger,
+    refused,
   }: {
     fakes: boolean;
     lookup?: Lookup;
     /** How long one read may take, opening the client included (`READ_TIMEOUT_MS`). */
     timeoutMs: number;
+    /** The mailbox refused the login of `used`: sets the Connection to Needs reconnection, if those are still its. */
+    refused?: (used: ReadableMailbox) => Promise<void>;
     /** Where the client logs, every command it sends included; a test seam. */
     logger?: ImapFlowOptions["logger"];
   },
@@ -288,7 +302,9 @@ export function openEmailReads(
       if ("ok" in endpoint)
         throw new Refused("This Connection can't be read right now.");
       const client = imapClient(username, password, endpoint, logger);
-      await client.connect();
+      await client.connect().catch((error: unknown) => {
+        throw loginRefused(error) ? new LoginRefused(readable) : error;
+      });
       return { client, folders };
     })().catch((error: unknown) => {
       // Opened again by the retry or the next read, unless one already did.
@@ -538,6 +554,17 @@ export function openEmailReads(
         } catch (error) {
           if (error instanceof Refused)
             return { outcome: "failed", text: error.message };
+          // Before a refused command: a refused LOGIN is a tagged NO too. Only the student can fix it, so it is never
+          // retried.
+          if (error instanceof LoginRefused && !signal.aborted) {
+            discard(used);
+            await refused?.(error.mailbox);
+            return {
+              outcome: "failed",
+              text: NEEDS_RECONNECTION_TEXT,
+              needsReconnection: true,
+            };
+          }
           if (commandRefused(error) && !signal.aborted)
             return {
               outcome: "failed",
@@ -546,11 +573,6 @@ export function openEmailReads(
           // IMAP can't abort one command: the client goes, and the next read opens another.
           discard(used);
           signal.throwIfAborted();
-          if (loginRefused(error))
-            return {
-              outcome: "failed",
-              text: "The mailbox refused nunio's login.",
-            };
           if (attempt > 1)
             return {
               outcome: "failed",
