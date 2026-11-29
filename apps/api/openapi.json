@@ -20236,7 +20236,8 @@
                   "password": {
                     "type": "string",
                     "minLength": 1,
-                    "maxLength": 1024
+                    "maxLength": 1024,
+                    "description": "The new password; by default the stored one."
                   },
                   "servers": {
                     "type": "object",
@@ -20286,10 +20287,7 @@
                     ],
                     "description": "New hosts and ports; by default the stored ones."
                   }
-                },
-                "required": [
-                  "password"
-                ]
+                }
               }
             }
           }

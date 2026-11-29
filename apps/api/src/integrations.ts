@@ -435,13 +435,24 @@ export function registerIntegrationRoutes(routes: OpenAPIHono<AppBindings>) {
       method: "post",
       path: "/api/me/connections/email/reconnect",
       request: body(
-        z.object({
-          password: z.string().min(1).max(1024),
-          servers: z
-            .object({ imap: MailServer, smtp: MailServer })
-            .optional()
-            .describe("New hosts and ports; by default the stored ones."),
-        }),
+        z
+          .object({
+            password: z
+              .string()
+              .min(1)
+              .max(1024)
+              .optional()
+              .describe("The new password; by default the stored one."),
+            servers: z
+              .object({ imap: MailServer, smtp: MailServer })
+              .optional()
+              .describe("New hosts and ports; by default the stored ones."),
+          })
+          .refine(
+            (login) =>
+              login.password !== undefined || login.servers !== undefined,
+            "The password again, or new hosts.",
+          ),
       ),
       responses: {
         200: Done,

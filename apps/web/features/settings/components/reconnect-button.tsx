@@ -172,7 +172,8 @@ function EmailReconnectDialog({
             onSubmit={(event) => {
               event.preventDefault();
               reconnect.mutate({
-                password,
+                // New hosts alone keep the stored password.
+                ...(password && { password }),
                 ...(changeServers && {
                   servers: {
                     imap: {
@@ -202,8 +203,8 @@ function EmailReconnectDialog({
                   }}
                 />
                 <FieldDescription className="text-xs leading-4">
-                  Dein Uni-Passwort für E-Mail. nunio prüft Lesen und Senden,
-                  bevor es speichert.
+                  Dein Uni-Passwort für E-Mail. Mit neuen Servern kannst du es
+                  leer lassen. nunio prüft Lesen und Senden, bevor es speichert.
                 </FieldDescription>
               </Field>
               {changeServers ? (
@@ -252,7 +253,7 @@ function EmailReconnectDialog({
           <Button
             type="submit"
             form={`${id}-form`}
-            disabled={reconnect.isPending || !password}
+            disabled={reconnect.isPending || (!password && !changeServers)}
             aria-busy={reconnect.isPending}
           >
             Anmelden

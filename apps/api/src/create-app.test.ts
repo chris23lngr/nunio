@@ -12996,6 +12996,7 @@ describe("connecting an OAuth Integration", () => {
     expect(fake.tokenRequests.at(-1)).toEqual({
       grantType: "authorization_code",
       clientId: cimdUrl(),
+      authMethod: "none",
       resource: fake.mcpUrl,
     });
     const credential = JSON.parse(
@@ -13081,6 +13082,7 @@ describe("connecting an OAuth Integration", () => {
     expect(fake.tokenRequests.at(-1)).toEqual({
       grantType: "authorization_code",
       clientId: clientA,
+      authMethod: "client_secret_basic",
       resource: fake.mcpUrl,
     });
     expect(await registrations()).toHaveLength(1);
@@ -13293,6 +13295,7 @@ describe("connecting an OAuth Integration", () => {
       expect(fake.tokenRequests.at(-1)).toEqual({
         grantType: "authorization_code",
         clientId: cimdUrl(),
+        authMethod: "none",
         resource: fake.mcpUrl,
       });
     } finally {
@@ -13895,6 +13898,32 @@ describe("the Connection's page", () => {
       cookie,
     );
     expect(back.status).toBe(200);
+
+    // New hosts alone reconnect with the stored password, tested again; without either nothing is tried.
+    const hostsOnly = await request(
+      "POST",
+      "/api/me/connections/email/reconnect",
+      cookie,
+      {
+        servers: { imap: mail.imap.implicitTls, smtp: mail.smtp.implicitTls },
+      },
+    );
+    expect(hostsOnly.status).toBe(200);
+    const neither = await request(
+      "POST",
+      "/api/me/connections/email/reconnect",
+      cookie,
+      {},
+    );
+    expect(neither.status).toBe(400);
+    // Every reconnect is a mailbox login, counted against the limit: the connect and three reconnects.
+    expect(
+      (
+        await admin.mailLoginLimit.findUniqueOrThrow({
+          where: { studentId: connection.studentId },
+        })
+      ).count,
+    ).toBe(4);
   });
 });
 

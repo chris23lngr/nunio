@@ -310,6 +310,55 @@ test("reconnects Email with the password again, and names the step that failed",
   ).toBeTruthy();
 });
 
+test("reconnects Email with new hosts and the stored password", async () => {
+  const bodies: unknown[] = [];
+  api.route("GET", "/api/me/integrations", () =>
+    Response.json({
+      integrations: [
+        {
+          ...connectedEmail,
+          connection: {
+            ...connectedEmail.connection,
+            state: "needs_reconnection",
+          },
+        },
+      ],
+    }),
+  );
+  api.route("POST", "/api/me/connections/email/reconnect", async (request) => {
+    bodies.push(await request.json());
+    return Response.json({ status: "ok" });
+  });
+  const user = userEvent.setup();
+  renderConnections();
+
+  const connected = within(
+    await screen.findByRole("region", { name: "Verbunden" }),
+  );
+  await user.click(
+    within(connected.getAllByRole("listitem")[0]!).getByRole("button", {
+      name: "Neu anmelden",
+    }),
+  );
+  const dialog = within(await screen.findByRole("dialog"));
+  const anmelden = dialog.getByRole("button", { name: "Anmelden" });
+  expect(anmelden.hasAttribute("disabled")).toBe(true);
+  await user.click(dialog.getByRole("button", { name: "Server ändern" }));
+  await user.type(dialog.getByLabelText("IMAP-Server"), "imap.uni.test");
+  await user.type(dialog.getByLabelText("SMTP-Server"), "smtp.uni.test");
+  await user.click(anmelden);
+
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(bodies).toEqual([
+    {
+      servers: {
+        imap: { host: "imap.uni.test", port: 993 },
+        smtp: { host: "smtp.uni.test", port: 587 },
+      },
+    },
+  ]);
+});
+
 test("connects Email: recognises the university, tests reading and sending, then saves the chosen folders", async () => {
   let connected = false;
   const requests: Record<string, unknown> = {};
