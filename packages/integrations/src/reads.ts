@@ -9,9 +9,19 @@ import type { MCPClient } from "@ai-sdk/mcp";
 import { createMCPClient, MCPClientError } from "@ai-sdk/mcp";
 import type { PrismaClient } from "@nunio/db";
 import type { Principal } from "@nunio/delegation";
+import { withOwner } from "@nunio/delegation";
 import type { ConnectionCredentialKeys } from "@nunio/keys";
 import type { McpAccess, McpServer } from "./access.js";
-import { connectionAccess, NeedsReconnection, Unavailable } from "./access.js";
+import {
+  connectionAccess,
+  NEEDS_RECONNECTION_TEXT,
+  NeedsReconnection,
+  setNeedsReconnection,
+  Unavailable,
+} from "./access.js";
+import type { MailServer } from "./email/providers.js";
+import type { ReadableMailbox } from "./email/reads.js";
+import { openEmailReads } from "./email/reads.js";
 import { publicFetch } from "./public-fetch.js";
 import type { ToolResult } from "./shape.js";
 import { shapeError, shapeResult } from "./shape.js";
@@ -253,10 +263,6 @@ const lostConnection = (error: unknown) =>
   !(error instanceof DeadlinePassed) &&
   !(MCPClientError.isInstance(error) && error.statusCode !== undefined);
 
-/** What the model is told of a Connection found to need reconnection. */
-const NEEDS_RECONNECTION_TEXT =
-  "This Connection needs reconnection: the student must sign in to it again in nunio. Its tools are unavailable until then.";
-
 /** A read that found the Connection needs reconnection; it is marked so and never retried. */
 const needsReconnection = (): ReadResult => ({
   outcome: "failed",
@@ -399,13 +405,91 @@ export function createIntegrationReads({
   credentials: ConnectionCredentialKeys;
   fakes: boolean;
 }) {
+  /** The Connection's mailbox, if it is the student's, Connected, and through the offered Email Integration. */
+  async function mailboxOf(
+    p: Principal,
+    connectionId: string,
+  ): Promise<ReadableMailbox | null> {
+    const row = await withOwner(db, p, (tx) =>
+      tx.connection.findFirst({
+        where: { id: connectionId, state: "connected" },
+        include: { credential: true, integration: true },
+      }),
+    );
+    const { integration, credential } = row ?? {};
+    if (
+      !row?.servers ||
+      !credential ||
+      integration?.kind !== "email" ||
+      integration.status !== "offered"
+    )
+      return null;
+    const { username, password } = JSON.parse(
+      credentials.open(row.id, {
+        version: credential.keyVersion,
+        ciphertext: credential.ciphertext,
+      }),
+    ) as { username: string; password: string };
+    const { imap } = row.servers as unknown as { imap: MailServer };
+    return { username, password, imap, folders: row.folders };
+  }
+  /** The kind of the Connection's Integration; null when it isn't the student's. */
+  async function kindOf(p: Principal, connectionId: string) {
+    const row = await withOwner(db, p, (tx) =>
+      tx.connection.findFirst({
+        where: { id: connectionId },
+        select: { integration: { select: { kind: true } } },
+      }),
+    );
+    return row?.integration.kind ?? null;
+  }
   return {
-    /** A lazy read session on one of the student's Connections; it reads the credentials at its first read. */
+    /**
+     * A lazy read session on one of the student's Connections, over MCP or, for Email, IMAP; it reads the credentials
+     * at its first read.
+     */
     open(p: Principal, connectionId: string): ReadSession {
-      return openMcpReads(
-        connectionAccess({ db, credentials, fakes }, p, connectionId),
-        { fakes },
-      );
+      let session: ReadSession | undefined;
+      return {
+        async read(toolName, args, options) {
+          if (!session) {
+            const kind = await kindOf(p, connectionId).catch(() => undefined);
+            // Not knowing the kind fails this read; the next one asks again.
+            if (kind === undefined)
+              return {
+                outcome: "failed",
+                text: "This Connection can't be read right now.",
+              };
+            session ??=
+              kind === "email"
+                ? openEmailReads(() => mailboxOf(p, connectionId), {
+                    fakes,
+                    timeoutMs: READ_TIMEOUT_MS,
+                    refused: () =>
+                      withOwner(db, p, (tx, studentId) =>
+                        setNeedsReconnection(
+                          tx,
+                          studentId,
+                          connectionId,
+                          "login_failed",
+                        ),
+                      ),
+                  })
+                : openMcpReads(
+                    connectionAccess(
+                      { db, credentials, fakes },
+                      p,
+                      connectionId,
+                    ),
+                    { fakes },
+                  );
+          }
+          return session.read(toolName, args, options);
+        },
+        async close() {
+          await session?.close();
+        },
+      };
     },
   };
 }

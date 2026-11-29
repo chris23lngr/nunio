@@ -17,6 +17,7 @@ import {
   withOwner,
 } from "@nunio/delegation";
 import type { IntegrationReads } from "@nunio/integrations";
+import { offeredDefinition } from "@nunio/integrations";
 import type { SourceKeys } from "@nunio/keys";
 import type {
   Citation,
@@ -147,7 +148,7 @@ async function unavailableOf(tx: Transaction, snapshot: ConnectionTools) {
 
 /**
  * The read tools a Run's step offers: those it started with on, of its Connections that are still Connected through
- * an offered MCP Integration. Email's tools join with its read slice (#292).
+ * an offered Integration. Email's search names only the folders the student picked.
  */
 async function readableToolsOf(
   tx: Transaction,
@@ -157,15 +158,17 @@ async function readableToolsOf(
     where: {
       id: { in: snapshot.map((c) => c.connectionId) },
       state: "connected",
-      integration: { status: "offered", kind: "mcp" },
+      integration: { status: "offered" },
     },
     orderBy: { integrationKey: "asc" },
     select: {
       id: true,
+      folders: true,
       integration: {
         select: {
           key: true,
           name: true,
+          kind: true,
           tools: {
             where: { class: "read", chatOnly: false },
             orderBy: { name: "asc" },
@@ -174,17 +177,23 @@ async function readableToolsOf(
       },
     },
   });
-  return connections.flatMap(({ id, integration }) => {
+  return connections.flatMap(({ id, folders, integration }) => {
     const on = snapshot.find((c) => c.connectionId === id)?.tools ?? [];
     return integration.tools
       .filter((tool) => on.includes(tool.name))
-      .map((tool) => ({
-        connectionId: id,
-        integration: { key: integration.key, name: integration.name },
-        name: tool.name,
-        label: tool.label,
-        definition: tool.definition as ReadableTool["definition"],
-      }));
+      .map((tool) => {
+        const definition = tool.definition as ReadableTool["definition"];
+        return {
+          connectionId: id,
+          integration: { key: integration.key, name: integration.name },
+          name: tool.name,
+          label: tool.label,
+          definition: offeredDefinition(
+            { kind: integration.kind, folders },
+            { name: tool.name, definition },
+          ),
+        };
+      });
   });
 }
 

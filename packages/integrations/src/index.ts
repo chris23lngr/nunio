@@ -24,6 +24,7 @@ export {
   type FolderListing,
   type ToolMode,
 } from "./connections.js";
+export { offeredDefinition } from "./email/folders.js";
 export type { MailboxCheck, MailFolder } from "./email/mailbox.js";
 export {
   type Discovery,

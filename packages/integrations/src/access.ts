@@ -24,6 +24,10 @@ export type ReconnectionCause =
   /** The mailbox refused the stored IMAP or SMTP login. */
   | "login_failed";
 
+/** What the model is told of a Connection found to need reconnection. */
+export const NEEDS_RECONNECTION_TEXT =
+  "This Connection needs reconnection: the student must sign in to it again in nunio. Its tools are unavailable until then.";
+
 /** Where an MCP Connection is read or written: its catalog server, and the student's access token. */
 export interface McpServer {
   mcpUrl: string;

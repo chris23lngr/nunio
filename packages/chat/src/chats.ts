@@ -5,6 +5,7 @@ import type { PrismaClient } from "@nunio/db";
 import type { Delegation, Principal, Transaction } from "@nunio/delegation";
 import { withOwner } from "@nunio/delegation";
 import type { IntegrationReads } from "@nunio/integrations";
+import { offeredDefinition } from "@nunio/integrations";
 import type { SourceKeys } from "@nunio/keys";
 import type {
   Citation,
@@ -328,8 +329,9 @@ export function createChats({
     );
   }
   /**
-   * The read and write tools of the Connections the Chat may use: selected, Connected, and through an offered MCP
-   * Integration. Email's tools join with its own slices (#292, #299).
+   * The read and write tools of the Connections the Chat may use: selected, Connected, and through an offered
+   * Integration. Email offers only its reads, its search naming only the folders the student picked; its writes join
+   * with their own slice (#299).
    */
   async function connectionTools(
     p: Principal,
@@ -361,7 +363,7 @@ export function createChats({
           chatId,
           connection: {
             state: "connected",
-            integration: { status: "offered", kind: "mcp" },
+            integration: { status: "offered" },
           },
         },
         orderBy: { connection: { integrationKey: "asc" } },
@@ -369,11 +371,13 @@ export function createChats({
           connection: {
             select: {
               id: true,
+              folders: true,
               integration: {
                 select: {
                   key: true,
                   name: true,
                   logo: true,
+                  kind: true,
                   tools: {
                     where: {
                       class: { in: ["read", "write", "write_always_asked"] },
@@ -387,21 +391,32 @@ export function createChats({
         },
       }),
     );
-    const tools = selected.flatMap(({ connection: { id, integration } }) =>
-      integration.tools.map((tool) => ({
-        connectionId: id,
-        integration: {
-          key: integration.key,
-          name: integration.name,
-          logo: integration.logo,
-        },
-        name: tool.name,
-        label: tool.label,
-        class: tool.class,
-        headlineArgument: tool.headlineArgument,
-        definition: tool.definition as ReadableTool["definition"],
-        definitionHash: tool.definitionHash,
-      })),
+    const tools = selected.flatMap(
+      ({ connection: { id, folders, integration } }) =>
+        integration.tools
+          .filter(
+            (tool) => integration.kind !== "email" || tool.class === "read",
+          )
+          .map((tool) => {
+            const definition = tool.definition as ReadableTool["definition"];
+            return {
+              connectionId: id,
+              integration: {
+                key: integration.key,
+                name: integration.name,
+                logo: integration.logo,
+              },
+              name: tool.name,
+              label: tool.label,
+              class: tool.class,
+              headlineArgument: tool.headlineArgument,
+              definition: offeredDefinition(
+                { kind: integration.kind, folders },
+                { name: tool.name, definition },
+              ),
+              definitionHash: tool.definitionHash,
+            };
+          }),
     );
     return {
       readable: tools.flatMap(({ class: kind, integration, ...tool }) =>
