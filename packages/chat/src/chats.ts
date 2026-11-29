@@ -4,7 +4,8 @@ import type { Artifacts } from "@nunio/artifacts";
 import type { PrismaClient } from "@nunio/db";
 import type { Delegation, Principal, Transaction } from "@nunio/delegation";
 import { withOwner } from "@nunio/delegation";
-import type { IntegrationReads } from "@nunio/integrations";
+import type { IntegrationReads, ToolClass } from "@nunio/integrations";
+import { isGrantable } from "@nunio/integrations";
 import type { SourceKeys } from "@nunio/keys";
 import type {
   Citation,
@@ -181,6 +182,11 @@ export function createChats({
                     : [],
                 )
               : [],
+            granted: parts
+              ? (JSON.parse(parts) as ChatPart[]).flatMap((part) =>
+                  part.type === "tool-integrationWrite" ? [part.output] : [],
+                )
+              : [],
           };
         }),
       );
@@ -221,13 +227,18 @@ export function createChats({
     return {
       // Each earlier proposal follows its answer as a line, with what became of it (ADR-0019, "History").
       ...historyFrom(
-        recent.messages.map(({ proposals, starts, ...message }) => ({
+        recent.messages.map(({ proposals, starts, granted, ...message }) => ({
           ...message,
           text:
-            message.text === null || !(proposals.length || starts.length)
+            message.text === null ||
+            !(proposals.length || starts.length || granted.length)
               ? message.text
               : [
                   message.text,
+                  ...granted.map(
+                    (write) =>
+                      `(You performed "${write.tool.label}" in ${write.integration.name} without asking, as the student always allows it: ${write.outcome}.)`,
+                  ),
                   ...proposals.map((part) => lines.get(part.key)!),
                   ...starts.map(startLine),
                 ]
@@ -377,6 +388,10 @@ export function createChats({
         headlineArgument: tool.headlineArgument,
         definition: tool.definition as ReadableTool["definition"],
         definitionHash: tool.definitionHash,
+        grantable: isGrantable({
+          class: tool.class as ToolClass,
+          chatOnly: tool.chatOnly,
+        }),
       })),
     );
     return {
@@ -475,7 +490,21 @@ export function createChats({
     };
     /** Proposals that passed the Plan's rules, and Integration writes, by tool call, asked once the answer is saved. */
     const proposals = new Map<string, Proposal>();
-    const writes = integrationWriteTools(turn, proposals, writable, tools);
+    /** The turn's Action key of each tool call that has one, by tool call: written inline or asked, in one count. */
+    const keyed = new Map<string, string>();
+    const keyFor = (toolCallId: string) => {
+      let key = keyed.get(toolCallId);
+      if (!key) {
+        key = `${chatId}:${answerId}:${keyed.size}`;
+        keyed.set(toolCallId, key);
+      }
+      return key;
+    };
+    const writes = integrationWriteTools(turn, proposals, writable, tools, {
+      p,
+      delegation,
+      keyFor,
+    });
     const approve = approveProposal(turn, {
       plan,
       p,
@@ -485,8 +514,8 @@ export function createChats({
     });
     /** The key of each proposal held, by tool call, in the order the turn made them. */
     const keys = new Map<string, string>();
-    const keyed =
-      <Input, Status extends { type: string }>(
+    const asking =
+      <Input, Status extends { type: string } | undefined>(
         approval: (
           input: Input,
           options: { toolCallId: string },
@@ -494,20 +523,20 @@ export function createChats({
       ) =>
       async (input: Input, options: { toolCallId: string }) => {
         const status = await approval(input, options);
-        if (status.type === "user-approval")
-          keys.set(options.toolCallId, `${chatId}:${answerId}:${keys.size}`);
+        if (status?.type === "user-approval")
+          keys.set(options.toolCallId, keyFor(options.toolCallId));
         return status;
       };
     const toolApproval = {
-      proposeStudyBlock: keyed(approve.create),
-      proposeStudyBlockMove: keyed(approve.move),
-      proposeStudyBlockRemove: keyed(approve.remove),
-      proposeTask: keyed(approve.task),
-      proposeTaskReopen: keyed(approve.reopen),
+      proposeStudyBlock: asking(approve.create),
+      proposeStudyBlockMove: asking(approve.move),
+      proposeStudyBlockRemove: asking(approve.remove),
+      proposeTask: asking(approve.task),
+      proposeTaskReopen: asking(approve.reopen),
       ...Object.fromEntries(
         Object.entries(writes.toolApproval).map(([name, approval]) => [
           name,
-          keyed(approval),
+          asking(approval),
         ]),
       ),
     };
@@ -521,6 +550,7 @@ export function createChats({
       toolApproval,
       started,
       closeReads: reads.close,
+      dispatched: writes.dispatched,
     };
   }
   /** The saved answers of a Chat, newest first, with their parts opened. */
@@ -917,6 +947,7 @@ export function createChats({
         toolApproval,
         started: artifact,
         closeReads,
+        dispatched,
       } = setUp;
       const messages: ModelMessage[] = [
         ...history.turns.flatMap((turn): ModelMessage[] => [
@@ -941,6 +972,8 @@ export function createChats({
             toolApproval,
             last: n === maxSteps,
           };
+          // A step that sent a write is never run again, or the write would be sent twice.
+          const sent = dispatched();
           const stepped = await retryRateLimited(
             () =>
               delegation.meter(
@@ -957,6 +990,7 @@ export function createChats({
                   ),
               ),
             options.signal,
+            () => dispatched() === sent,
           );
           const refusal = turn.refusal();
           if (refusal === "gone") return { status: "gone" } as const;
