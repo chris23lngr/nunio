@@ -92,6 +92,7 @@ model Connection {
   credential ConnectionCredential?
   grants     Grant[]
   chats      ChatConnection[]
+  chatsRead  ChatConnectionRead[]
   agentTools AgentConnectionTool[]
 
   @@unique([studentId, integrationKey])

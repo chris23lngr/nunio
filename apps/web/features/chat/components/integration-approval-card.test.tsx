@@ -9,6 +9,7 @@ const proposal = (
   args: Record<string, unknown>,
   headlineArgument: string | null = "title",
   grantable = true,
+  taintedBy: string[] = [],
 ): IntegrationProposal => ({
   type: "tool-integrationCall",
   toolCallId: "call-1",
@@ -32,6 +33,7 @@ const proposal = (
     status: "awaiting_approval",
     decision: null,
     arguments: args,
+    taintedBy,
   },
 });
 const ask = (
@@ -137,4 +139,36 @@ test("a write that is never grantable offers no „künftig immer erlauben“", 
 
   expect(always()).toBeNull();
   expect(screen.queryByRole("checkbox")).toBeNull();
+});
+
+test("says it asks a write that is Immer erlaubt because the Chat read other Integrations, and offers no checkbox", () => {
+  render(
+    <IntegrationApprovalCard
+      proposal={proposal({ title: "Woche 3" }, "title", true, [
+        "E-Mail",
+        "Kalender",
+      ])}
+      position={{ index: 0, total: 1 }}
+      busy={false}
+      onDecide={() => {}}
+    />,
+  );
+
+  screen.getByText(
+    "Normalerweise „Immer erlaubt“. nunio fragt diesmal, weil dieser Chat vorher Inhalte aus E-Mail und Kalender gelesen hat.",
+  );
+  expect(screen.queryByRole("checkbox")).toBeNull();
+});
+
+test("never says so on a card the tool always asks for", () => {
+  render(
+    <IntegrationApprovalCard
+      proposal={proposal({ title: "Woche 3" }, "title", false, ["E-Mail"])}
+      position={{ index: 0, total: 1 }}
+      busy={false}
+      onDecide={() => {}}
+    />,
+  );
+
+  expect(screen.queryByText(/Normalerweise/)).toBeNull();
 });

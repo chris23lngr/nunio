@@ -326,8 +326,11 @@ export function inboxTool(
       const noticeLines = read.notices.map((n) => {
         if (n.text !== null) {
           for (const sourceId of n.derivedFrom) turn.sources.add(sourceId);
-          for (const connectionId of n.derivedFromConnections)
+          // Content read from those Connections, which taints like reading them.
+          for (const connectionId of n.derivedFromConnections) {
             turn.connections.add(connectionId);
+            turn.read.add(connectionId);
+          }
         }
         const handle = turn.handleFor("notice", n.id);
         return `- ${handle} · from ${n.agentName} · sent ${at(n.createdAt)} · ${n.text ?? "(text unavailable)"}`;

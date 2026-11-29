@@ -59,8 +59,8 @@ function told(
  * The write tools of the Connections a Chat may use, built from their pinned definitions. Each call is first offered
  * to the gate under the turn's next key, to perform at once on its Connection's Grant (Immer erlaubt): it then runs
  * inline, and the model is told how it went. Any other call is held in `proposals` as an `integration.call` Action,
- * asked of the student once the answer is saved (ADR-0019 "proposal batches"), under the same key. The Connection
- * joins `turn.connections`, since the answer then holds what was or would be written through it. `taken` holds the
+ * asked of the student once the answer is saved (ADR-0019 "proposal batches"), under the same key. Both pass the gate
+ * the Connections the Chat read before the call (taint). The Connection joins `turn.connections`, since the answer then holds what was or would be written through it. `taken` holds the
  * model names other tools have, so none is given twice.
  */
 export function integrationWriteTools(
@@ -118,11 +118,14 @@ export function integrationWriteTools(
         pinHash: writableTool.definitionHash,
         arguments: input,
       };
+      // What the Chat read before this call; a read later in the turn doesn't taint it.
+      const connectionsRead = [...turn.read];
       // Counted before it is sent, as a write that throws may have gone out all the same.
       dispatched += 1;
       const outcome = await granted.delegation.performGranted(granted.p, {
         key: granted.keyFor(toolCallId),
         intent: { kind: "integration.call", ...args },
+        connectionsRead,
       });
       if (outcome) {
         turn.give(toolCallId, told(shown, outcome));
@@ -144,6 +147,7 @@ export function integrationWriteTools(
         args,
         shown,
         notes: [],
+        connectionsRead,
       });
       return { type: "user-approval" };
     };

@@ -469,11 +469,19 @@ export function createChats({
     chatId: string,
     answerId: string = randomUUID(),
   ) {
-    const [history, timeZone, { readable, writable, unavailable }] =
+    const [history, timeZone, { readable, writable, unavailable }, read] =
       await Promise.all([
         earlier(p, chatId),
         plan.timeZone(p),
         connectionTools(p, chatId),
+        // Read in earlier turns: taint lasts for the rest of the Chat.
+        withOwner(db, p, (tx) =>
+          tx.chatConnectionRead.findMany({
+            where: { chatId },
+            orderBy: { connectionId: "asc" },
+            select: { connectionId: true },
+          }),
+        ),
       ]);
     if (!history) return null;
     const dated = chatContext(clock.now(), timeZone, history.courses);
@@ -482,6 +490,7 @@ export function createChats({
       ? { ...dated, text: `${dated.text}\n${unavailableLine(unavailable)}` }
       : dated;
     const turn = createTurn();
+    for (const { connectionId } of read) turn.read.add(connectionId);
     const started: { current?: ArtifactStart; claimed?: boolean } = {};
     const reads = integrationReadTools(turn, integrations, p, readable);
     const tools = {
@@ -1117,6 +1126,15 @@ export function createChats({
           },
         });
         await recordLastActivity(tx, chatId, createdAt);
+        // Saved with the answer that holds what was read, for every later turn.
+        await tx.chatConnectionRead.createMany({
+          data: [...turn.read].map((connectionId) => ({
+            chatId,
+            connectionId,
+            studentId,
+          })),
+          skipDuplicates: true,
+        });
         return tx.chatMessage.create({
           data: {
             id,
@@ -1148,6 +1166,9 @@ export function createChats({
           .perform(p, {
             key,
             intent: intentOf(proposal),
+            ...(proposal.kind === "integration.call" && {
+              connectionsRead: proposal.connectionsRead,
+            }),
           })
           .catch((error: unknown) =>
             console.error(

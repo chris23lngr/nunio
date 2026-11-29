@@ -196,8 +196,15 @@ export interface ActionRecord {
     fingerprint: string;
     expiresAt: Date;
     decision: "approved" | "denied" | null;
+    /** The other Connections read before an Integration write that made it ask instead of acting on its Grant. */
+    taintedBy: TaintingConnection[] | null;
   } | null;
   events: { at: Date; type: string; detail: unknown }[];
+}
+/** A Connection read before an Integration write, with its Integration as the catalog names it (#297). */
+export interface TaintingConnection {
+  connectionId: string;
+  integration: { key: string; name: string };
 }
 /** An Action whose Approval is still open at `at`: unanswered, not withdrawn and not yet expired, which no timer marks. */
 export const openApprovalAt = (at: Date) => ({
@@ -374,9 +381,33 @@ function recordOf(a: Row): ActionRecord {
       fingerprint: a.approval.fingerprint,
       expiresAt: a.approval.expiresAt,
       decision: a.approval.decision as "approved" | "denied" | null,
+      taintedBy: a.approval.taintedBy as TaintingConnection[] | null,
     },
     events: a.events.map(({ at, type, detail }) => ({ at, type, detail })),
   };
+}
+
+/** A request to perform an Action under a key. */
+export interface PerformRequest {
+  key: string;
+  intent: ActionIntent;
+  /** For a Chat's Integration Action, every Connection the Chat read so far, in the order read (taint, #297). */
+  connectionsRead?: readonly string[];
+}
+
+/** The student's Connections among `ids`, in that order, with their Integrations; one that is gone drops out. */
+async function taintingConnections(
+  tx: Transaction,
+  ids: readonly string[],
+): Promise<TaintingConnection[]> {
+  const rows = await tx.connection.findMany({
+    where: { id: { in: [...ids] } },
+    select: { id: true, integration: { select: { key: true, name: true } } },
+  });
+  return ids.flatMap((id) => {
+    const row = rows.find((r) => r.id === id);
+    return row ? [{ connectionId: id, integration: row.integration }] : [];
+  });
 }
 
 /** The UTC offset of a time zone at an instant, in milliseconds. */
@@ -889,11 +920,11 @@ export function createGate({
 
   /**
    * `perform`, and `performGranted` with `grantedOnly`: then anything but a dispatch on a Grant records nothing and
-   * answers null.
+   * answers null. `connectionsRead`, for a Chat's Integration Action, holds every Connection the Chat read so far.
    */
   async function performAs(
     p: Principal,
-    { key, intent }: { key: string; intent: ActionIntent },
+    { key, intent, connectionsRead }: PerformRequest,
     { grantedOnly = false }: { grantedOnly?: boolean } = {},
   ): Promise<ActionOutcome | null> {
     const definition = definitions[intent?.kind as Kind];
@@ -960,20 +991,16 @@ export function createGate({
           );
         planCheck = await planRules.check(tx, parsed, now);
       }
-      // A Chat's new Integration Action offered as granted reads its Connection's Grant and the granted writes its turn
-      // already made, whose keys share `chatId:answerId:`; under a lock on that prefix, so the turn's calls are counted
-      // in turn. A write the Chat asks never reads it, so it is never sent on a Grant set meanwhile.
+      // A Chat's new Integration Action reads its Connection's Grant. Offered as granted, it also counts the granted
+      // writes its turn already made, whose keys share `chatId:answerId:`; under a lock on that prefix, so the turn's
+      // calls are counted in turn. A write the Chat asks reads the Grant only to say whether taint made it ask: it is
+      // never sent on a Grant set meanwhile.
       let connectionGrant: { id: string } | null = null;
       let grantedWrites = 0;
-      if (
-        grantedOnly &&
-        !run &&
-        !existing &&
-        subject &&
-        parsed.kind === "integration.call"
-      ) {
+      if (!run && !existing && subject && parsed.kind === "integration.call") {
         const turn = key.slice(0, key.lastIndexOf(":") + 1);
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${studentId}:${turn}`}))`;
+        if (grantedOnly)
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${studentId}:${turn}`}))`;
         connectionGrant = await tx.grant.findUnique({
           where: {
             connectionId_toolName: {
@@ -983,13 +1010,14 @@ export function createGate({
           },
           select: { id: true },
         });
-        grantedWrites = await tx.action.count({
-          where: {
-            kind: "integration.call",
-            key: { startsWith: turn },
-            grantId: { not: null },
-          },
-        });
+        if (grantedOnly)
+          grantedWrites = await tx.action.count({
+            where: {
+              kind: "integration.call",
+              key: { startsWith: turn },
+              grantId: { not: null },
+            },
+          });
       }
       // When a free-text Agent's new Task would be due, which Automatisch asks for within the next 24 hours.
       let taskDue: Date | null = null;
@@ -1030,7 +1058,7 @@ export function createGate({
             subject,
           )
         : "";
-      const decision: Decision = decideAction({
+      const decided: Decision = decideAction({
         intent: { kind: intent.kind, args },
         subject,
         fingerprint,
@@ -1046,6 +1074,7 @@ export function createGate({
         inRun: Boolean(run),
         connectionGrant,
         grantedWrites,
+        connectionsRead,
         approval: existing?.approval
           ? {
               id: existing.approval.id,
@@ -1058,11 +1087,14 @@ export function createGate({
             }
           : null,
       });
-      if (
-        grantedOnly &&
-        !(decision.outcome === "dispatch" && "grantId" in decision.authority)
-      )
-        return { outcome: null } as const;
+      const onGrant =
+        decided.outcome === "dispatch" && "grantId" in decided.authority;
+      if (grantedOnly && !onGrant) return { outcome: null } as const;
+      // Only `performGranted` acts on a Connection's Grant; asked after its answer, a Chat's write is asked.
+      const decision: Decision =
+        onGrant && !grantedOnly && parsed.kind === "integration.call"
+          ? { outcome: "await_approval" }
+          : decided;
       // Asking keeps the record as it is: an unanswered request stays open with what the student was shown.
       if (existing && decision.outcome === "await_approval")
         return { outcome: outcomeOf(existing) } as const;
@@ -1121,6 +1153,10 @@ export function createGate({
         const expiresAt = new Date(
           Math.min(now.getTime() + approvalMs, deadline?.getTime() ?? Infinity),
         );
+        // Named as the catalog names them now, so the card can still name one Disconnected later.
+        const taintedBy = decision.taintedBy?.length
+          ? await taintingConnections(tx, decision.taintedBy)
+          : null;
         await tx.approval.create({
           data: {
             id: randomUUID(),
@@ -1128,6 +1164,7 @@ export function createGate({
             actionId,
             fingerprint,
             expiresAt,
+            ...(taintedBy && { taintedBy: taintedBy as object[] }),
           },
         });
         await event(tx, studentId, actionId, "approval_requested", {
@@ -1185,17 +1222,15 @@ export function createGate({
   }
 
   const gate = {
-    perform: (p: Principal, req: { key: string; intent: ActionIntent }) =>
+    perform: (p: Principal, req: PerformRequest) =>
       performAs(p, req) as Promise<ActionOutcome>,
 
     /**
      * Performs an Integration Action only on its Connection's Grant, as a Chat's write runs in its turn without a card.
      * When the gate would ask or refuse instead, nothing is recorded and it answers null: the call is then asked.
      */
-    performGranted: (
-      p: Principal,
-      req: { key: string; intent: ActionIntent },
-    ) => performAs(p, req, { grantedOnly: true }),
+    performGranted: (p: Principal, req: PerformRequest) =>
+      performAs(p, req, { grantedOnly: true }),
 
     async decide(
       student: Principal,

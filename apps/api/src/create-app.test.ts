@@ -15127,6 +15127,115 @@ describe("a Chat reading through its Connections (#291)", () => {
       ]);
     });
 
+    describe("after the Chat read another Connection (taint, #297)", () => {
+      /** The student's Email Connection, as connecting stores one; nothing here reads through it. */
+      async function emailConnection(cookie: string) {
+        const id = randomUUID();
+        await admin.connection.create({
+          data: {
+            id,
+            studentId: await studentId(cookie),
+            integrationKey: "email",
+            accountLabel: "lea@uni.test",
+            keyVersion: "test",
+            keyCiphertext: "wrapped",
+          },
+        });
+        return id;
+      }
+
+      it("saves a read for the rest of the Chat, and a read of the write's own Connection keeps its Grant", async () => {
+        const chat = await readingChat("lea-taint-own");
+        await setMode(chat.headers, "notes.create_page", "always_allowed");
+        scriptCalls(["testnotizen__notes_read", { id: "note-1" }]);
+        await askInChat(chat.headers, chat.chatId, "Was steht in Notiz 1?");
+
+        expect(
+          await admin.chatConnectionRead.findMany({
+            where: { chatId: chat.chatId },
+            select: { connectionId: true },
+          }),
+        ).toEqual([{ connectionId: chat.connectionId }]);
+
+        const before = callsTo("notes.create_page");
+        const { parts } = await askToWrite(chat, [
+          "testnotizen__notes_create_page",
+          pageTitled("Woche 1"),
+        ]);
+        expect(callsTo("notes.create_page") - before).toBe(1);
+        expect(parts.map((part) => part.type)).toContain(
+          "tool-integrationWrite",
+        );
+        expect(
+          parts.filter((part) => part.type === "tool-integrationCall"),
+        ).toEqual([]);
+      });
+
+      it("asks a write its Grant would cover in every later turn, and the card names the Integration read", async () => {
+        const chat = await readingChat("lea-taint-mail");
+        await setMode(chat.headers, "notes.create_page", "always_allowed");
+        const mail = await emailConnection(chat.cookie);
+        // As reading mail in an earlier turn saved it (#292).
+        await admin.chatConnectionRead.create({
+          data: {
+            chatId: chat.chatId,
+            connectionId: mail,
+            studentId: await studentId(chat.cookie),
+          },
+        });
+        const before = callsTo("notes.create_page");
+
+        for (const n of [1, 2]) {
+          const { answerId, parts } = await askToWrite(chat, [
+            "testnotizen__notes_create_page",
+            pageTitled(`Woche ${n}`),
+          ]);
+
+          const cards = parts.filter(
+            (part) => part.type === "tool-integrationCall",
+          );
+          expect(cards).toHaveLength(1);
+          expect(cards[0]).toMatchObject({
+            tool: { grantable: true },
+            action: { status: "awaiting_approval", taintedBy: ["E-Mail"] },
+          });
+          const [action] = await actionsOf(chat.chatId, answerId);
+          expect(action?.grantId).toBeNull();
+          expect(action?.approval?.taintedBy).toEqual([
+            {
+              connectionId: mail,
+              integration: { key: "email", name: "E-Mail" },
+            },
+          ]);
+        }
+        expect(callsTo("notes.create_page") - before).toBe(0);
+      });
+
+      it("names no taint on a card the tool always asks for", async () => {
+        const chat = await readingChat("lea-taint-share");
+        const mail = await emailConnection(chat.cookie);
+        await admin.chatConnectionRead.create({
+          data: {
+            chatId: chat.chatId,
+            connectionId: mail,
+            studentId: await studentId(chat.cookie),
+          },
+        });
+
+        const { parts } = await askToWrite(chat, [
+          "testnotizen__notes_share",
+          { pageId: "page-1", email: "tom@uni.test" },
+        ]);
+
+        expect(
+          parts.find((part) => part.type === "tool-integrationCall"),
+        ).toMatchObject({
+          tool: { grantable: false },
+          action: { status: "awaiting_approval", taintedBy: [] },
+        });
+      });
+    });
+
     it("keys inline granted and asked writes with one counter, and refuses a repeated key with other arguments", async () => {
       const chat = await readingChat("lea-granted-keys");
       await setMode(chat.headers, "notes.create_page", "always_allowed");

@@ -49,9 +49,11 @@ export {
   KeyConflictError,
   NotGrantableError,
   openApprovalAt,
+  type PerformRequest,
   type PlanRules,
   type Resolve,
   StaleApprovalError,
+  type TaintingConnection,
   UnknownActionError,
 } from "./gate.js";
 export { isHandedIn } from "./handed-in.js";

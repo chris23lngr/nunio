@@ -62,7 +62,9 @@ export const headlineFirst = (
 /**
  * A write through a Connection, asked at the composer (artboard 5A with 5B's checkbox): the Integration, nunio's label
  * and every argument of the exact Action (ADR-0010), the headline argument first, one of a batch. A grantable write
- * offers "künftig immer erlauben", which approves it and sets the tool to Immer erlaubt (#260).
+ * offers "künftig immer erlauben", which approves it and sets the tool to Immer erlaubt (#260). One that is Immer
+ * erlaubt but asked because the Chat read other Integrations says so instead (taint, #297); a write that always asks
+ * never does.
  */
 export function IntegrationApprovalCard({
   proposal,
@@ -80,6 +82,7 @@ export function IntegrationApprovalCard({
   onDecide: (decision: Decision) => void;
 }) {
   const { integration, tool } = proposal;
+  const taintedBy = tool.grantable ? (proposal.action?.taintedBy ?? []) : [];
   const [always, setAlways] = useState(false);
   const alwaysId = useId();
   return (
@@ -113,7 +116,11 @@ export function IntegrationApprovalCard({
             disabled={busy}
             // A tick from before the tool stopped being grantable no longer counts.
             onClick={() =>
-              onDecide(always && tool.grantable ? "grant" : "approve")
+              onDecide(
+                always && tool.grantable && !taintedBy.length
+                  ? "grant"
+                  : "approve",
+              )
             }
           >
             {busy && <LoaderCircle className="motion-safe:animate-spin" />}
@@ -128,7 +135,15 @@ export function IntegrationApprovalCard({
           tool.headlineArgument,
         )}
       />
-      {tool.grantable && (
+      {taintedBy.length > 0 && (
+        <p className="pt-1 text-sm text-base-600">
+          Normalerweise „Immer erlaubt“. nunio fragt diesmal, weil dieser Chat
+          vorher Inhalte aus{" "}
+          {new Intl.ListFormat("de", { type: "conjunction" }).format(taintedBy)}{" "}
+          gelesen hat.
+        </p>
+      )}
+      {tool.grantable && !taintedBy.length && (
         <label
           htmlFor={alwaysId}
           className="flex cursor-pointer items-start gap-2.5 pt-1"

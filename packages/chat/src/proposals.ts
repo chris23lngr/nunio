@@ -64,6 +64,8 @@ export type Proposal = {
       };
       /** What its card names. */
       shown: Pick<IntegrationCallPart, "integration" | "tool">;
+      /** The Connections the Chat had read when the model made the call, which may make it ask (taint). */
+      connectionsRead: string[];
     }
 );
 

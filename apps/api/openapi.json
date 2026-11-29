@@ -2373,6 +2373,13 @@
                     ],
                     "additionalProperties": {},
                     "description": "Every argument of the exact Action, opened while it awaits the student, to show as plain text; null otherwise."
+                  },
+                  "taintedBy": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "The Integrations, by name, whose content the Chat read before this write, which made it ask though the tool is Immer erlaubt; empty when that didn't cause the ask."
                   }
                 },
                 "required": [
@@ -2381,7 +2388,8 @@
                   "expiresAt",
                   "status",
                   "decision",
-                  "arguments"
+                  "arguments",
+                  "taintedBy"
                 ],
                 "description": "The Action the student is asked to approve; null if it could not be asked."
               }

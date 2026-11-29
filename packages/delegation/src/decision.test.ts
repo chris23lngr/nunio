@@ -823,4 +823,79 @@ describe("decideAction for an Integration Action", () => {
       expect(decideAction({ ...call, ...changes })).toEqual(expected);
     });
   });
+
+  // The caller passes every Connection read so far: read directly through its tools, or a record that lists it, such
+  // as a Notice pulled in through the Inbox tool. Both reach the gate alike, as one set.
+  describe("after the Chat read another Connection (taint)", () => {
+    const granted = { connectionGrant: { id: "grant-1" }, grantedWrites: 0 };
+    const tainted = (...connectionIds: string[]) => ({
+      outcome: "await_approval",
+      taintedBy: connectionIds,
+    });
+
+    it.each<[string, Partial<Snapshot>, object]>([
+      [
+        "asks instead of acting on the Grant after a direct read of another Connection",
+        { ...granted, connectionsRead: ["connection-mail"] },
+        tainted("connection-mail"),
+      ],
+      [
+        "asks after a record that lists another Connection was pulled in",
+        { ...granted, connectionsRead: ["connection-notice"] },
+        tainted("connection-notice"),
+      ],
+      [
+        "names every other Connection read, in the order read",
+        {
+          ...granted,
+          connectionsRead: ["connection-mail", "connection-1", "connection-2"],
+        },
+        tainted("connection-mail", "connection-2"),
+      ],
+      [
+        "acts on the Grant when only its own Connection was read",
+        { ...granted, connectionsRead: ["connection-1"] },
+        { outcome: "dispatch", authority: { grantId: "grant-1" } },
+      ],
+      [
+        "asks without naming taint when no Grant would have applied",
+        { connectionGrant: null, connectionsRead: ["connection-mail"] },
+        ask,
+      ],
+      [
+        "never names taint for a write that is always asked",
+        {
+          ...granted,
+          connectionsRead: ["connection-mail"],
+          ...withTool({ class: "write_always_asked" }),
+        },
+        ask,
+      ],
+      [
+        "never names taint for a Chat-only write",
+        {
+          ...granted,
+          connectionsRead: ["connection-mail"],
+          ...withTool({ chatOnly: true }),
+        },
+        ask,
+      ],
+      [
+        "names taint even once the turn made its 3 granted writes",
+        { ...granted, grantedWrites: 3, connectionsRead: ["connection-mail"] },
+        tainted("connection-mail"),
+      ],
+      [
+        "acts on the Approval of an asked write despite taint",
+        {
+          ...granted,
+          connectionsRead: ["connection-mail"],
+          approval: approved,
+        },
+        { outcome: "dispatch", authority: { approvalId: "approval-1" } },
+      ],
+    ])("%s", (_, changes, expected) => {
+      expect(decideAction({ ...call, ...changes })).toEqual(expected);
+    });
+  });
 });

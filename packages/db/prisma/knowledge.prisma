@@ -408,6 +408,7 @@ model Chat {
   courses     ChatCourse[]
   sources     ChatSource[]
   connections ChatConnection[]
+  connectionsRead ChatConnectionRead[]
   messages    ChatMessage[]
   runs     Run[]
 
@@ -450,6 +451,20 @@ model ChatConnection {
   @@id([chatId, connectionId])
   @@index([connectionId])
   @@map("chat_connection")
+}
+
+/// A Connection whose content the Chat read (#297), directly or through a record listing it: from then on, Grants on
+/// the Chat's other Connections don't apply for the rest of the Chat (ADR-0026).
+model ChatConnectionRead {
+  chatId       String
+  connectionId String
+  studentId    String
+  chat         Chat       @relation(fields: [chatId, studentId], references: [id, studentId], onDelete: Cascade)
+  connection   Connection @relation(fields: [connectionId, studentId], references: [id, studentId], onDelete: Cascade)
+
+  @@id([chatId, connectionId])
+  @@index([connectionId])
+  @@map("chat_connection_read")
 }
 
 enum ChatRole {
