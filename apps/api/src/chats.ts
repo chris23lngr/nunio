@@ -626,6 +626,8 @@ async function decideOne(
   part: Extract<ChatPart, { approvalId: string }>,
   actionId: string,
   d: Decision,
+  /** The turn's time ran out: an approved Integration write is then left for reconcile to perform. */
+  late = false,
 ) {
   try {
     const decided = await c.get("delegation").decide(
@@ -645,6 +647,11 @@ async function decideOne(
           part.type === "tool-integrationCall"
             ? `The student declined "${part.tool.label}" in ${part.integration.name}, so nothing was sent.`
             : "The student declined the proposal, so nothing changed.",
+        wrote: false,
+      };
+    if (late && part.type === "tool-integrationCall")
+      return {
+        outcome: integrationOutcomeOf(part, decided, null),
         wrote: false,
       };
     const { record, outcome } = await performApproved(c, p, decided);
@@ -706,7 +713,14 @@ async function reportDecisions(
   const outcomes: { approvalId: string; outcome: string }[] = [];
   let wrote = false;
   for (const [n, d] of body.decisions.entries()) {
-    const decided = await decideOne(c, p, proposals[n]!, actionIds[n]!, d);
+    const decided = await decideOne(
+      c,
+      p,
+      proposals[n]!,
+      actionIds[n]!,
+      d,
+      deadline.aborted,
+    );
     outcomes.push({ approvalId: d.approvalId, outcome: decided.outcome });
     wrote ||= decided.wrote;
   }

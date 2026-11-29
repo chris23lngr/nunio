@@ -969,6 +969,8 @@ export function createGate({
       // A Chat's new Integration Action offered as granted reads its Connection's Grant and the granted writes its turn
       // already made, whose keys share `chatId:answerId:`; under a lock on that prefix, so the turn's calls are counted
       // in turn. A write the Chat asks never reads it, so it is never sent on a Grant set meanwhile.
+      // A Chat turn's writes share its key up to the call: `chatId:answerId:`.
+      const turn = key.slice(0, key.lastIndexOf(":") + 1);
       let connectionGrant: { id: string } | null = null;
       let grantedWrites = 0;
       if (
@@ -978,7 +980,6 @@ export function createGate({
         subject &&
         parsed.kind === "integration.call"
       ) {
-        const turn = key.slice(0, key.lastIndexOf(":") + 1);
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${studentId}:${turn}`}))`;
         connectionGrant = await tx.grant.findUnique({
           where: {
@@ -997,15 +998,16 @@ export function createGate({
           },
         });
       }
-      // A Chat turn's writes share `chatId:answerId:`: once one of them is Unconfirmed, the turn takes no further write.
+      // Once one of a Chat turn's writes is Unconfirmed, the turn takes no further write.
       const turnUnconfirmed =
         !run &&
+        turn !== "" &&
         parsed.kind === "integration.call" &&
         (await tx.action.count({
           where: {
             kind: "integration.call",
             status: "unconfirmed",
-            key: { startsWith: key.slice(0, key.lastIndexOf(":") + 1) },
+            key: { startsWith: turn },
             NOT: { key },
           },
         })) > 0;

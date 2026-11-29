@@ -295,7 +295,7 @@ export function registerInboxRoutes(routes: OpenAPIHono<AppBindings>) {
           : null;
       };
       /** An Integration write as nunio names it, with the Chat whose composer resolves it. */
-      const writeOf = (actionId: string) => {
+      const writeAbout = (actionId: string) => {
         const a = actions.find((x) => x.id === actionId);
         const write = a && named.get(a.id);
         return write
@@ -380,7 +380,7 @@ export function registerInboxRoutes(routes: OpenAPIHono<AppBindings>) {
               const action =
                 subject.kind === "action" ? shown(subject.id) : null;
               const write =
-                subject.kind === "action" ? writeOf(subject.id) : null;
+                subject.kind === "action" ? writeAbout(subject.id) : null;
               const about =
                 subject.kind === "work"
                   ? work.get(subject.id)

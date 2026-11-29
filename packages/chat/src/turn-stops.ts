@@ -29,9 +29,7 @@ export function turnStops(
   /** Write calls under way, which the request waits for before it may stop the turn. */
   const writing = new Set<Promise<unknown>>();
   let inFlight = 0;
-  let stopAsked = false;
   const follow = () => {
-    stopAsked = true;
     if (!wrote && inFlight === 0) turn.abort(request!.reason);
   };
   if (request?.aborted) follow();
@@ -93,7 +91,7 @@ export function turnStops(
         inFlight -= 1;
         if (inFlight === 0) {
           if (wrote) request?.removeEventListener("abort", follow);
-          else if (stopAsked) turn.abort(request!.reason);
+          else if (request?.aborted) turn.abort(request.reason);
           run();
         }
       }
