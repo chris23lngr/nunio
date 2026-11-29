@@ -83,6 +83,8 @@ export function IntegrationApprovalCard({
 }) {
   const { integration, tool } = proposal;
   const taintedBy = tool.grantable ? (proposal.action?.taintedBy ?? []) : [];
+  // Asked though Immer erlaubt, a tainted write offers no grant.
+  const offersAlways = tool.grantable && !taintedBy.length;
   const [always, setAlways] = useState(false);
   const alwaysId = useId();
   return (
@@ -116,11 +118,7 @@ export function IntegrationApprovalCard({
             disabled={busy}
             // A tick from before the tool stopped being grantable no longer counts.
             onClick={() =>
-              onDecide(
-                always && tool.grantable && !taintedBy.length
-                  ? "grant"
-                  : "approve",
-              )
+              onDecide(always && offersAlways ? "grant" : "approve")
             }
           >
             {busy && <LoaderCircle className="motion-safe:animate-spin" />}
@@ -143,7 +141,7 @@ export function IntegrationApprovalCard({
           gelesen hat.
         </p>
       )}
-      {tool.grantable && !taintedBy.length && (
+      {offersAlways && (
         <label
           htmlFor={alwaysId}
           className="flex cursor-pointer items-start gap-2.5 pt-1"

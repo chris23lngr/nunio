@@ -391,11 +391,11 @@ function recordOf(a: Row): ActionRecord {
 export interface PerformRequest {
   key: string;
   intent: ActionIntent;
-  /** For a Chat's Integration Action, every Connection the Chat read so far, in the order read (taint, #297). */
+  /** For a Chat's Integration Action, every Connection the Chat read so far (taint, #297). */
   connectionsRead?: readonly string[];
 }
 
-/** The student's Connections among `ids`, in that order, with their Integrations; one that is gone drops out. */
+/** The student's Connections among `ids`, in their order, with their Integrations; one that is gone drops out. */
 async function taintingConnections(
   tx: Transaction,
   ids: readonly string[],
@@ -1058,7 +1058,7 @@ export function createGate({
             subject,
           )
         : "";
-      const decided: Decision = decideAction({
+      const verdict: Decision = decideAction({
         intent: { kind: intent.kind, args },
         subject,
         fingerprint,
@@ -1088,13 +1088,13 @@ export function createGate({
           : null,
       });
       const onGrant =
-        decided.outcome === "dispatch" && "grantId" in decided.authority;
+        verdict.outcome === "dispatch" && "grantId" in verdict.authority;
       if (grantedOnly && !onGrant) return { outcome: null } as const;
       // Only `performGranted` acts on a Connection's Grant; asked after its answer, a Chat's write is asked.
       const decision: Decision =
         onGrant && !grantedOnly && parsed.kind === "integration.call"
           ? { outcome: "await_approval" }
-          : decided;
+          : verdict;
       // Asking keeps the record as it is: an unanswered request stays open with what the student was shown.
       if (existing && decision.outcome === "await_approval")
         return { outcome: outcomeOf(existing) } as const;

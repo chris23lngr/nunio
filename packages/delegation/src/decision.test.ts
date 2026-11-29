@@ -845,7 +845,7 @@ describe("decideAction for an Integration Action", () => {
         tainted("connection-notice"),
       ],
       [
-        "names every other Connection read, in the order read",
+        "names every other Connection read, in the order given",
         {
           ...granted,
           connectionsRead: ["connection-mail", "connection-1", "connection-2"],

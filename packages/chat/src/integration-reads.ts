@@ -86,7 +86,7 @@ export function isIntegrationRead(
  * The read tools of the Connections a Chat or a Run step may read, built from their pinned definitions without calling
  * the server. They run without asking; each Connection's session opens at its first read and closes with `close`.
  * Every call counts toward the read limit, answered or failed, and the Connection joins `turn.connections`, so what the
- * answer or step writes is sealed under its key, and `turn.read`, so Grants on other Connections stop applying.
+ * answer or step writes is sealed under its key, and `turn.connectionsRead`, so Grants on other Connections stop applying.
  */
 export function integrationReadTools(
   turn: Turn,
@@ -130,7 +130,7 @@ export function integrationReadTools(
         }
         turn.connections.add(connectionId);
         // Read whether it answers or fails, as a failed read may still have shown the model something.
-        turn.read.add(connectionId);
+        turn.connectionsRead.add(connectionId);
         let session = sessions.get(connectionId);
         if (!session) {
           session = reads.open(p, connectionId);

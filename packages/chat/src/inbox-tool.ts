@@ -329,7 +329,7 @@ export function inboxTool(
           // Content read from those Connections, which taints like reading them.
           for (const connectionId of n.derivedFromConnections) {
             turn.connections.add(connectionId);
-            turn.read.add(connectionId);
+            turn.connectionsRead.add(connectionId);
           }
         }
         const handle = turn.handleFor("notice", n.id);

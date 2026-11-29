@@ -132,8 +132,8 @@ export interface Snapshot<K extends Kind = Kind> {
   /** The Integration writes the Chat turn already dispatched on a Grant. */
   grantedWrites?: number;
   /**
-   * For an Integration Action, every Connection the Chat read so far, in the order read: directly, or through a record
-   * that lists it (ADR-0026). Any other than the Action's own suspends its Grant (taint).
+   * For an Integration Action, every Connection the Chat read so far: directly, or through a record that lists it
+   * (ADR-0026). Any other than the Action's own suspends its Grant (taint).
    */
   connectionsRead?: readonly string[];
 }

@@ -60,8 +60,9 @@ function told(
  * to the gate under the turn's next key, to perform at once on its Connection's Grant (Immer erlaubt): it then runs
  * inline, and the model is told how it went. Any other call is held in `proposals` as an `integration.call` Action,
  * asked of the student once the answer is saved (ADR-0019 "proposal batches"), under the same key. Both pass the gate
- * the Connections the Chat read before the call (taint). The Connection joins `turn.connections`, since the answer then holds what was or would be written through it. `taken` holds the
- * model names other tools have, so none is given twice.
+ * the Connections the Chat read before the call (taint). The Connection joins `turn.connections`, since the answer then
+ * holds what was or would be written through it. `taken` holds the model names other tools have, so none is given
+ * twice.
  */
 export function integrationWriteTools(
   turn: Turn,
@@ -119,7 +120,7 @@ export function integrationWriteTools(
         arguments: input,
       };
       // What the Chat read before this call; a read later in the turn doesn't taint it.
-      const connectionsRead = [...turn.read];
+      const connectionsRead = [...turn.connectionsRead];
       // Counted before it is sent, as a write that throws may have gone out all the same.
       dispatched += 1;
       const outcome = await granted.delegation.performGranted(granted.p, {
