@@ -8558,6 +8558,7 @@ describe("an Agent's form", () => {
               agentId: a.agentId,
               openApprovals: 1,
             },
+            connection: null,
             raisedAt: expect.any(String),
             state: "open",
             closedAt: null,
@@ -12988,6 +12989,8 @@ describe("connecting an OAuth Integration", () => {
         integrationKey: "testnotizen",
         state: "connected",
         accountLabel: workspace,
+        // The vendor's account id, which a Reconnect must sign in to again.
+        accountId: "workspace-1",
       },
     ]);
     expect(fake.tokenRequests.at(-1)).toEqual({
@@ -13792,7 +13795,7 @@ describe("the Connection's page", () => {
     expect(JSON.stringify(body)).not.toContain(password);
   });
 
-  it("names Lesen (IMAP) when the stored login no longer works, and keeps the folders", async () => {
+  it("names Lesen (IMAP) when the stored login no longer works, sets Needs reconnection once, and keeps the folders until Reconnect with the new password", async () => {
     const cookie = await signUp("connection-folders-login");
     await connectEmail(cookie);
     const connection = await admin.connection.findFirstOrThrow({
@@ -13830,12 +13833,68 @@ describe("the Connection's page", () => {
       });
     }
     expect(
+      await admin.connection.findUniqueOrThrow({
+        where: { id: connection.id },
+        select: { folders: true, state: true, stateCause: true },
+      }),
+    ).toEqual({
+      folders: ["INBOX"],
+      state: "needs_reconnection",
+      stateCause: "login_failed",
+    });
+    expect(
+      await admin.intervention.findMany({
+        where: { studentId: connection.studentId, kind: "reconnect" },
+        select: { dedupeKey: true },
+      }),
+    ).toEqual([{ dedupeKey: `reconnect:${connection.id}` }]);
+    const listedRow = await request("GET", "/api/me/integrations", cookie);
+    expect(
       (
-        await admin.connection.findUniqueOrThrow({
-          where: { id: connection.id },
-        })
-      ).folders,
-    ).toEqual(["INBOX"]);
+        (await listedRow.json()) as {
+          integrations: { key: string; connection: { state: string } | null }[];
+        }
+      ).integrations.find((i) => i.key === "email")?.connection?.state,
+    ).toBe("needs_reconnection");
+
+    // Reconnect tests the mailbox again as at connect: a wrong password stores nothing.
+    const wrong = await request(
+      "POST",
+      "/api/me/connections/email/reconnect",
+      cookie,
+      { password: "noch falscher" },
+    );
+    expect(wrong.status).toBe(422);
+    expect(await wrong.json()).toEqual({ error: "login_failed", step: "imap" });
+    const reconnected = await request(
+      "POST",
+      "/api/me/connections/email/reconnect",
+      cookie,
+      { password },
+    );
+    expect(reconnected.status).toBe(200);
+    expect(
+      await admin.connection.findUniqueOrThrow({
+        where: { id: connection.id },
+        select: {
+          folders: true,
+          state: true,
+          stateCause: true,
+          keyCiphertext: true,
+        },
+      }),
+    ).toEqual({
+      folders: ["INBOX"],
+      state: "connected",
+      stateCause: null,
+      keyCiphertext: connection.keyCiphertext,
+    });
+    const back = await request(
+      "GET",
+      "/api/me/connections/email/folders",
+      cookie,
+    );
+    expect(back.status).toBe(200);
   });
 });
 
@@ -14036,6 +14095,300 @@ describe("a Chat reading through its Connections (#291)", () => {
       offeredTools.at(-1)!.filter((name) => name.startsWith("testnotizen__")),
     ).toEqual([]);
     expect(await selectedIn(headers, chatId)).toEqual(["testnotizen"]);
+    // The model is told the Connection is unavailable.
+    expect(JSON.stringify(prompts.at(-1))).toContain(
+      "Unavailable: the student's Connection to Testnotizen needs reconnection, so its tools are left out.",
+    );
+  });
+
+  /** The Connection's stored credentials, opened. */
+  async function credentialOf(connectionId: string) {
+    const row = await admin.connectionCredential.findUniqueOrThrow({
+      where: { connectionId },
+    });
+    return {
+      row,
+      credential: JSON.parse(
+        connectionCredentials.open(connectionId, {
+          version: row.keyVersion,
+          ciphertext: row.ciphertext,
+        }),
+      ) as { accessToken: string; refreshToken: string; expiresAt: string },
+    };
+  }
+
+  const refreshes = () =>
+    fake.tokenRequests.filter((r) => r.grantType === "refresh_token").length;
+
+  /** The Connection's state and why, as stored. */
+  const stateOf = (connectionId: string) =>
+    admin.connection.findUniqueOrThrow({
+      where: { id: connectionId },
+      select: { state: true, stateCause: true },
+    });
+
+  /** The student's "‹Integration› neu verbinden" Interventions, as the Inbox shows them. */
+  async function reconnectInterventions(headers: Record<string, string>) {
+    const inbox = await app.request(`${apiOrigin}/api/me/inbox`, { headers });
+    expect(inbox.status).toBe(200);
+    return (
+      (await inbox.json()) as {
+        interventions: {
+          kind: string;
+          title: string;
+          state: string;
+          connection: { integrationKey: string } | null;
+        }[];
+      }
+    ).interventions.filter((i) => i.kind === "reconnect");
+  }
+
+  it("refreshes the token once when two reads at the same time find it expired, and both read", async () => {
+    const { headers, chatId, connectionId } = await readingChat("lea-refresh");
+    const before = refreshes();
+    const stale = (await credentialOf(connectionId)).credential;
+    fake.expireAccessTokens();
+    const results = scriptCalls(
+      ["testnotizen__notes_read", { id: "note-1" }],
+      ["testnotizen__notes_read", { id: "note-2" }],
+    );
+
+    await askInChat(headers, chatId, "Was steht in meinen Notizen?");
+
+    expect(refreshes() - before).toBe(1);
+    expect(results()).toEqual([
+      expect.stringContaining("Lineare Algebra"),
+      expect.stringContaining("Projekt"),
+    ]);
+    const { credential } = await credentialOf(connectionId);
+    expect(credential.accessToken).not.toBe(stale.accessToken);
+    expect(credential.refreshToken).not.toBe(stale.refreshToken);
+    expect(fake.calls.at(-1)!.token).toBe(credential.accessToken);
+    expect(await stateOf(connectionId)).toEqual({
+      state: "connected",
+      stateCause: null,
+    });
+  });
+
+  it("refreshes ahead of a call once the stored expiry has passed, though the service would still take the token", async () => {
+    const { headers, chatId, connectionId } = await readingChat("lea-ahead");
+    const { row, credential } = await credentialOf(connectionId);
+    const sealed = connectionCredentials.seal(
+      connectionId,
+      JSON.stringify({
+        ...credential,
+        expiresAt: new Date(Date.now() - 1000).toISOString(),
+      }),
+    );
+    await admin.connectionCredential.update({
+      where: { connectionId: row.connectionId },
+      data: { keyVersion: sealed.version, ciphertext: sealed.ciphertext },
+    });
+    const before = refreshes();
+    const results = scriptCalls(["testnotizen__notes_read", { id: "note-1" }]);
+
+    await askInChat(headers, chatId, "Was steht in meinen Notizen?");
+
+    expect(refreshes() - before).toBe(1);
+    expect(results()).toEqual([expect.stringContaining("Lineare Algebra")]);
+    const refreshed = (await credentialOf(connectionId)).credential;
+    expect(Date.parse(refreshed.expiresAt)).toBeGreaterThan(Date.now());
+    expect(fake.calls.at(-1)!.token).toBe(refreshed.accessToken);
+  });
+
+  it.each([
+    {
+      cause: "unauthorized",
+      when: "a 401 survives one refresh",
+      arrange: () =>
+        fake.script(
+          "notes.read",
+          { kind: "http", status: 401 },
+          { kind: "http", status: 401 },
+        ),
+    },
+    {
+      cause: "invalid_grant",
+      when: "the refresh token is refused",
+      arrange: () => {
+        fake.expireAccessTokens();
+        fake.invalidateRefreshTokens();
+      },
+    },
+    {
+      cause: "insufficient_scope",
+      when: "the service answers 403 insufficient_scope",
+      arrange: () => fake.script("notes.read", { kind: "http", status: 403 }),
+    },
+  ])(
+    "sets Needs reconnection ($cause) when $when, without retrying, and the next turn leaves the tools out",
+    async ({ cause, arrange }) => {
+      const { headers, chatId, connectionId } = await readingChat(
+        `lea-cause-${cause}`,
+      );
+      arrange();
+      const before = callsTo("notes.read");
+      const results = scriptCalls([
+        "testnotizen__notes_read",
+        { id: "note-1" },
+      ]);
+
+      await askInChat(headers, chatId, "Was steht in meinen Notizen?");
+
+      expect(results()).toEqual([
+        expect.stringContaining("This Connection needs reconnection"),
+      ]);
+      expect(await stateOf(connectionId)).toEqual({
+        state: "needs_reconnection",
+        stateCause: cause,
+      });
+      // Only the refreshed token is tried again after a 401; nothing else is retried.
+      expect(callsTo("notes.read") - before).toBe(
+        cause === "unauthorized" ? 2 : cause === "invalid_grant" ? 0 : 1,
+      );
+      expect(await reconnectInterventions(headers)).toEqual([
+        expect.objectContaining({
+          title: "Testnotizen",
+          state: "open",
+          connection: { integrationKey: "testnotizen" },
+        }),
+      ]);
+
+      await askInChat(headers, chatId, "Und jetzt?");
+
+      expect(
+        offeredTools.at(-1)!.filter((name) => name.startsWith("testnotizen__")),
+      ).toEqual([]);
+      expect(await selectedIn(headers, chatId)).toEqual(["testnotizen"]);
+      // Still one Intervention for the Connection.
+      expect(await reconnectInterventions(headers)).toHaveLength(1);
+    },
+  );
+
+  /** Signs in again at the vendor through Reconnect; returns where nunio sends the student back. */
+  async function reconnect(cookie: string) {
+    const started = await api.request(
+      `${apiUrl}/api/me/connections/testnotizen/oauth/reconnect`,
+      { method: "POST", headers: { cookie, origin: appOrigin } },
+    );
+    expect(started.status).toBe(200);
+    const { authorizationUrl } = (await started.json()) as {
+      authorizationUrl: string;
+    };
+    const url = new URL(authorizationUrl);
+    // The same flow as connecting: every scope, the pinned resource, PKCE.
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({
+      scope: "notes",
+      resource: fake.mcpUrl,
+      code_challenge_method: "S256",
+    });
+    const atVendor = await fetch(authorizationUrl, { redirect: "manual" });
+    const back = await api.request(atVendor.headers.get("location")!, {
+      headers: { cookie },
+    });
+    expect(back.status).toBe(302);
+    return back.headers.get("location")!;
+  }
+
+  it("reconnects the same Connection through the same flow, keeping its content key, Grants and Chat selection, and the Intervention lapses", async () => {
+    const { cookie, headers, chatId, connectionId } =
+      await readingChat("lea-reconnect");
+    const granted = await app.request(
+      `${apiOrigin}/api/me/connections/testnotizen/tools/notes.create_page`,
+      {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ mode: "always_allowed" }),
+      },
+    );
+    expect(granted.status).toBe(200);
+    fake.script("notes.read", { kind: "http", status: 403 });
+    scriptCalls(["testnotizen__notes_read", { id: "note-1" }]);
+    await askInChat(headers, chatId, "Was steht in meinen Notizen?");
+    const before = await admin.connection.findUniqueOrThrow({
+      where: { id: connectionId },
+    });
+    expect(before.state).toBe("needs_reconnection");
+    // Without a Connection there is nothing to reconnect.
+    const stranger = await signUp("lea-reconnect-stranger");
+    const none = await api.request(
+      `${apiUrl}/api/me/connections/testnotizen/oauth/reconnect`,
+      { method: "POST", headers: { cookie: stranger, origin: appOrigin } },
+    );
+    expect(none.status).toBe(404);
+
+    const location = await reconnect(cookie);
+
+    expect(location).toBe(`${appOrigin}/settings/connections/testnotizen`);
+    const after = await admin.connection.findUniqueOrThrow({
+      where: { id: connectionId },
+      include: { grants: true },
+    });
+    expect(after).toMatchObject({
+      state: "connected",
+      stateCause: null,
+      keyVersion: before.keyVersion,
+      keyCiphertext: before.keyCiphertext,
+      accountId: before.accountId,
+    });
+    expect(after.stateSince.getTime()).toBeGreaterThan(
+      before.stateSince.getTime(),
+    );
+    expect(after.grants.map((grant) => grant.toolName)).toEqual([
+      "notes.create_page",
+    ]);
+    expect(
+      await admin.connection.count({
+        where: { studentId: await studentId(cookie) },
+      }),
+    ).toBe(1);
+    expect(await selectedIn(headers, chatId)).toEqual(["testnotizen"]);
+    expect(await reconnectInterventions(headers)).toEqual([
+      expect.objectContaining({ state: "lapsed" }),
+    ]);
+    // The Chat reads through it again.
+    const results = scriptCalls(["testnotizen__notes_read", { id: "note-1" }]);
+    await askInChat(headers, chatId, "Und jetzt?");
+    expect(results()).toEqual([expect.stringContaining("Lineare Algebra")]);
+  });
+
+  it("refuses a Reconnect that signed in to another account, changing nothing", async () => {
+    const { cookie, headers, chatId, connectionId } = await readingChat(
+      "lea-reconnect-other",
+    );
+    fake.script("notes.read", { kind: "http", status: 403 });
+    scriptCalls(["testnotizen__notes_read", { id: "note-1" }]);
+    await askInChat(headers, chatId, "Was steht in meinen Notizen?");
+    const before = await credentialOf(connectionId);
+    fake.setWorkspace({ id: "workspace-other", name: "Fremde Notizen" });
+
+    let location: string;
+    try {
+      location = await reconnect(cookie);
+    } finally {
+      fake.setWorkspace({ id: "workspace-1", name: "Testnotizen" });
+    }
+
+    expect(location).toBe(
+      `${appOrigin}/settings/connections/testnotizen?error=account_mismatch`,
+    );
+    expect(await stateOf(connectionId)).toEqual({
+      state: "needs_reconnection",
+      stateCause: "insufficient_scope",
+    });
+    expect((await credentialOf(connectionId)).row.ciphertext).toBe(
+      before.row.ciphertext,
+    );
+    expect(
+      (
+        await admin.connection.findUniqueOrThrow({
+          where: { id: connectionId },
+        })
+      ).accountLabel,
+    ).toBe("Testnotizen");
+    expect(await reconnectInterventions(headers)).toEqual([
+      expect.objectContaining({ state: "open" }),
+    ]);
   });
 
   it("refuses a Connection the student doesn't have, and another student's Chat", async () => {
@@ -14202,7 +14555,7 @@ describe("a Chat reading through its Connections (#291)", () => {
   it("doesn't retry a 4xx", async () => {
     const { headers, chatId } = await readingChat("lea-no-retry");
     const before = callsTo("notes.read");
-    fake.script("notes.read", { kind: "http", status: 403 });
+    fake.script("notes.read", { kind: "http", status: 400 });
     const results = scriptCalls(["testnotizen__notes_read", { id: "note-1" }]);
 
     const response = await app.request(
@@ -14227,7 +14580,7 @@ describe("a Chat reading through its Connections (#291)", () => {
     expect(readsOf(answered.body)).toEqual([
       expect.objectContaining({ outcome: "failed" }),
     ]);
-    expect(results()).toEqual(["The service refused the request (HTTP 403)."]);
+    expect(results()).toEqual(["The service refused the request (HTTP 400)."]);
   });
 
   it("cuts long results and shows only a line for what isn't text", async () => {
