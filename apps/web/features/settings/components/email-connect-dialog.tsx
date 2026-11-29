@@ -39,7 +39,7 @@ const noServers = {
 };
 
 /** What a refused mailbox means to the student, except a failed login, which shows its step. */
-function refusalMessage(error: Error) {
+export function refusalMessage(error: Error) {
   if (!(error instanceof MailboxRefused)) return error.message;
   switch (error.refusal.error) {
     case "port_refused":
@@ -54,7 +54,7 @@ function refusalMessage(error: Error) {
 }
 
 /** One step of the login check, with its outcome. */
-function Step({ ok, children }: { ok: boolean; children: string }) {
+export function Step({ ok, children }: { ok: boolean; children: string }) {
   const Icon = ok ? Check : X;
   return (
     <span

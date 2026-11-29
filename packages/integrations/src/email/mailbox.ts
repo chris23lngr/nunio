@@ -101,9 +101,11 @@ export async function listMailboxFolders(
   const imap = await mailEndpoint("imap", login.imap, options);
   if ("ok" in imap) return imap;
   const folders = await imapFolders(login.username, login.password, imap);
-  return folders
-    ? { ok: true, folders }
-    : { ok: false, reason: "login_failed", step: "imap" };
+  if (Array.isArray(folders)) return { ok: true, folders };
+  // The stored login: only a refused one is the student's to fix; an unreachable server is a short failure.
+  return folders === "refused"
+    ? { ok: false, reason: "login_failed", step: "imap" }
+    : { ok: false, reason: "server_refused" };
 }
 
 /** The certificate is checked against the host name; an IP literal host has no SNI name. */
@@ -125,7 +127,8 @@ export async function loginToMailbox({
   smtp: MailEndpoint;
 }): Promise<MailboxCheck> {
   const folders = await imapFolders(username, password, imapAt);
-  if (!folders) return { ok: false, reason: "login_failed", step: "imap" };
+  if (!Array.isArray(folders))
+    return { ok: false, reason: "login_failed", step: "imap" };
 
   const smtp = nodemailer.createTransport({
     host: smtpAt.address,
@@ -181,12 +184,15 @@ export function imapClient(
   return imap;
 }
 
-/** Logs in to IMAP and lists the selectable folders, INBOX first; null when connecting or logging in fails. */
+/**
+ * Logs in to IMAP and lists the selectable folders, INBOX first; or why it couldn't: the server refused the login, or
+ * connecting failed.
+ */
 async function imapFolders(
   username: string,
   password: string,
   imapAt: MailEndpoint,
-): Promise<MailFolder[] | null> {
+): Promise<MailFolder[] | "refused" | "unreachable"> {
   const imap = imapClient(username, password, imapAt);
   try {
     await imap.connect();
@@ -215,8 +221,11 @@ async function imapFolders(
             a.path.localeCompare(b.path, "de"),
         )
     );
-  } catch {
+  } catch (error) {
     imap.close();
-    return null;
+    return (error as { authenticationFailed?: boolean } | null)
+      ?.authenticationFailed === true
+      ? "refused"
+      : "unreachable";
   }
 }

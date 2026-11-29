@@ -6,6 +6,7 @@ export const interventionKinds = [
   "approval_expired",
   "unconfirmed",
   "run_approvals",
+  "reconnect",
 ] as const;
 export type Kind = (typeof interventionKinds)[number];
 
@@ -21,15 +22,17 @@ export type Cause =
       subject: { kind: "action"; id: string };
     }
   /** An Agent's Run that ended with Approvals still open (ADR-0006); one for all of them. */
-  | { kind: "run_approvals"; subject: { kind: "run"; id: string } };
+  | { kind: "run_approvals"; subject: { kind: "run"; id: string } }
+  /** A Connection that Needs reconnection (#261): "‹Integration› neu verbinden", lapsing on Reconnect or Disconnect. */
+  | { kind: "reconnect"; subject: { kind: "connection"; id: string } };
 
 /** What an Intervention is about. */
 export type Subject = Cause["subject"];
 
 /**
  * The cause's key, stored as the Intervention's `dedupeKey`: `shortfall:<workId>`,
- * `disagreement:<fact|obligation>:<id>`, `approval_expired:<actionId>`, `unconfirmed:<actionId>` or
- * `run_approvals:<runId>`.
+ * `disagreement:<fact|obligation>:<id>`, `approval_expired:<actionId>`, `unconfirmed:<actionId>`,
+ * `run_approvals:<runId>` or `reconnect:<connectionId>`.
  * Phase 9 Runs wrote `approval_expired` and `unconfirmed` keys already, and Agent Runs write `run_approvals` keys, so
  * the format must not change.
  */
@@ -52,6 +55,8 @@ export function causeOf(key: string): Cause {
         return { kind, subject: { kind: "action", id } };
       case "run_approvals":
         return { kind, subject: { kind: "run", id } };
+      case "reconnect":
+        return { kind, subject: { kind: "connection", id } };
       case "disagreement": {
         const [on, ...of] = rest;
         const subjectId = of.join(":");
@@ -75,6 +80,7 @@ export function causesOf({
   actions,
   pausedForCourses,
   runsAwaitingApproval = [],
+  connectionsNeedingReconnection = [],
 }: {
   shortfalls: readonly Shortfall[];
   review: {
@@ -95,6 +101,8 @@ export function causesOf({
   pausedForCourses: readonly string[];
   /** Agent Runs that ended with Approvals still open. */
   runsAwaitingApproval?: readonly string[];
+  /** Connections that Need reconnection; one cause each, whatever the Agents and Chats that use them. */
+  connectionsNeedingReconnection?: readonly string[];
 }): Cause[] {
   const disagreement = (on: "obligation" | "fact", { id }: Flagged): Cause => ({
     kind: "disagreement",
@@ -136,6 +144,12 @@ export function causesOf({
       }),
     ...runsAwaitingApproval.map(
       (id): Cause => ({ kind: "run_approvals", subject: { kind: "run", id } }),
+    ),
+    ...connectionsNeedingReconnection.map(
+      (id): Cause => ({
+        kind: "reconnect",
+        subject: { kind: "connection", id },
+      }),
     ),
   ];
 }

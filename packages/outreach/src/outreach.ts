@@ -19,6 +19,8 @@ export type InterventionView = {
   closedAt: Date | null;
   /** The Agent Run it is about, as it is now: its Agent and how many of its Approvals are open; null once deleted. */
   run: { agentId: string; agentName: string; openApprovals: number } | null;
+  /** The Connection it is about, by its Integration; null for other kinds or once Disconnected. */
+  connection: { integrationKey: string; integrationName: string } | null;
 };
 
 /**
@@ -264,7 +266,7 @@ export function createOutreach({
       briefings: BriefingView[];
     }> {
       const at = clock.now();
-      const [rows, briefings, runs, notices] = await withOwner(
+      const [rows, briefings, runs, notices, connections] = await withOwner(
         db,
         student,
         async (tx) => {
@@ -288,9 +290,40 @@ export function createOutreach({
               !r.causeEndedAt &&
               !runs.some((run) => run.id === r.runId && run.actions.length),
           );
-          if (lapsed.length)
+          const aboutConnections = (
+            await tx.intervention.findMany({
+              where: { kind: "reconnect" },
+              select: { id: true, dedupeKey: true, causeEndedAt: true },
+            })
+          ).map((r) => ({
+            ...r,
+            connectionId: causeOf(r.dedupeKey).subject.id,
+          }));
+          const connections = await tx.connection.findMany({
+            where: { id: { in: aboutConnections.map((r) => r.connectionId) } },
+            select: {
+              id: true,
+              state: true,
+              integrationKey: true,
+              integration: { select: { name: true } },
+            },
+          });
+          // A Connection's Intervention lapses as soon as it is Reconnected or Disconnected, before the next sync.
+          const lapsedConnections = aboutConnections.filter(
+            (r) =>
+              !r.causeEndedAt &&
+              !connections.some(
+                (c) =>
+                  c.id === r.connectionId && c.state === "needs_reconnection",
+              ),
+          );
+          if (lapsed.length || lapsedConnections.length)
             await tx.intervention.updateMany({
-              where: { id: { in: lapsed.map((r) => r.id) } },
+              where: {
+                id: {
+                  in: [...lapsed, ...lapsedConnections].map((r) => r.id),
+                },
+              },
               data: { causeEndedAt: at },
             });
           return Promise.all([
@@ -298,6 +331,7 @@ export function createOutreach({
             briefingsOf(tx),
             runs,
             noticesOf(tx),
+            connections,
           ]);
         },
       );
@@ -314,12 +348,27 @@ export function createOutreach({
             }
           : null;
       };
+      const connectionOf = (
+        subject: Subject,
+      ): InterventionView["connection"] => {
+        const connection =
+          subject.kind === "connection"
+            ? connections.find((c) => c.id === subject.id)
+            : undefined;
+        return connection
+          ? {
+              integrationKey: connection.integrationKey,
+              integrationName: connection.integration.name,
+            }
+          : null;
+      };
       const views = rows.map((r): InterventionView => {
         const cause = causeOf(r.dedupeKey);
         return {
           id: r.id,
           ...cause,
           run: runOf(cause.subject),
+          connection: connectionOf(cause.subject),
           raisedAt: r.createdAt,
           state: r.acknowledgedAt
             ? "acknowledged"

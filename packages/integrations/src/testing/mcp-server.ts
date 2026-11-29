@@ -36,6 +36,8 @@ export interface FakeMcpServerOptions {
   tokenLifetime?: number;
   /** The account name each token response carries as `workspace_name`, as Notion's does. Default "Testnotizen". */
   workspaceName?: string;
+  /** The account id each token response carries as `workspace_id`, as Notion's does. Default "workspace-1". */
+  workspaceId?: string;
   /**
    * Speak only legacy SSE: a GET on the MCP URL opens the event stream and names the endpoint to POST to, and a POST
    * on the MCP URL is refused with 405, as by a server without Streamable HTTP.
@@ -102,6 +104,8 @@ export interface FakeMcpServer {
   removeTool(name: string): void;
   /** Expires every access token issued so far, so the next call gets a 401. */
   expireAccessTokens(): void;
+  /** Signs the next authorizations in to another account: the `workspace_id` and `workspace_name` they carry. */
+  setWorkspace(workspace: { id: string; name: string }): void;
   /** Answers every refresh token issued so far with `invalid_grant`. */
   invalidateRefreshTokens(): void;
   stop(): Promise<void>;
@@ -118,6 +122,8 @@ export interface TokenRequest {
   grantType: string;
   /** The client id it presented. */
   clientId?: string;
+  /** How it authenticated: HTTP Basic, the secret in the body, or as a public client. */
+  authMethod: "client_secret_basic" | "client_secret_post" | "none";
   /** The `resource` it named (RFC 8707), if any. */
   resource?: string;
 }
@@ -154,7 +160,8 @@ export async function startFakeMcpServer(
   options: FakeMcpServerOptions = {},
 ): Promise<FakeMcpServer> {
   const tokenLifetime = options.tokenLifetime ?? 3600;
-  const workspaceName = options.workspaceName ?? "Testnotizen";
+  let workspaceName = options.workspaceName ?? "Testnotizen";
+  let workspaceId = options.workspaceId ?? "workspace-1";
   const clients = new Map<string, Client>();
   const codes = new Map<string, Code>();
   const accessTokens = new Map<string, AccessToken>();
@@ -347,6 +354,11 @@ export async function startFakeMcpServer(
     tokenRequests.push({
       grantType: params.get("grant_type") ?? "",
       clientId: credentials(req, params).clientId,
+      authMethod: /^Basic /i.test(req.headers.authorization ?? "")
+        ? "client_secret_basic"
+        : params.has("client_secret")
+          ? "client_secret_post"
+          : "none",
       ...(params.has("resource") && { resource: params.get("resource")! }),
     });
     const clientId = authenticate(req, params);
@@ -397,6 +409,7 @@ export async function startFakeMcpServer(
       refresh_token: refresh,
       scope: "notes",
       workspace_name: workspaceName,
+      workspace_id: workspaceId,
     });
   }
 
@@ -662,6 +675,10 @@ export async function startFakeMcpServer(
     },
     removeTool(name) {
       tools.delete(name);
+    },
+    setWorkspace(workspace) {
+      workspaceId = workspace.id;
+      workspaceName = workspace.name;
     },
     expireAccessTokens() {
       for (const access of accessTokens.values()) access.expiresAt = 0;

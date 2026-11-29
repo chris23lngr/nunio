@@ -92,6 +92,13 @@ const Intervention = z
       .describe(
         "The Agent Run whose open Approvals it is about, to open in the Agent's Activity; null for other kinds or once the Agent is deleted.",
       ),
+    connection: z
+      .object({ integrationKey: z.string() })
+      .nullable()
+      .describe(
+        "reconnect: the Connection to sign in to again (‹Integration› neu verbinden), by its Integration; null for " +
+          "other kinds or once Disconnected. The title is the Integration's name.",
+      ),
     raisedAt: z.date(),
     state: z.enum(["open", "acknowledged", "dismissed", "lapsed"]),
     closedAt: z.date().nullable(),
@@ -368,38 +375,49 @@ export function registerInboxRoutes(routes: OpenAPIHono<AppBindings>) {
       );
       return c.json(
         {
-          interventions: interventions.map(({ subject, run, ...i }) => {
-            const action = subject.kind === "action" ? shown(subject.id) : null;
-            const write =
-              subject.kind === "action" ? writeOf(subject.id) : null;
-            const about =
-              subject.kind === "work"
-                ? work.get(subject.id)
-                : subject.kind === "action"
-                  ? (action?.work ??
-                    (write && { title: write.tool.label, course: null }))
-                  : subject.kind === "run"
-                    ? run && { title: run.agentName, course: null }
-                    : flagged.get(subject.id);
-            return {
-              ...i,
-              title: about?.title ?? goneTitle,
-              course: about?.course ?? null,
-              action,
-              write,
-              run: run && {
-                id: subject.id,
-                agentId: run.agentId,
-                openApprovals: run.openApprovals,
-              },
-              shortMinutes:
+          interventions: interventions.map(
+            ({ subject, run, connection, ...i }) => {
+              const action =
+                subject.kind === "action" ? shown(subject.id) : null;
+              const write =
+                subject.kind === "action" ? writeOf(subject.id) : null;
+              const about =
                 subject.kind === "work"
-                  ? (plan.proposal.shortfalls.find(
-                      (s) => s.workId === subject.id,
-                    )?.shortMinutes ?? null)
-                  : null,
-            };
-          }),
+                  ? work.get(subject.id)
+                  : subject.kind === "action"
+                    ? (action?.work ??
+                      (write && { title: write.tool.label, course: null }))
+                    : subject.kind === "run"
+                      ? run && { title: run.agentName, course: null }
+                      : subject.kind === "connection"
+                        ? connection && {
+                            title: connection.integrationName,
+                            course: null,
+                          }
+                        : flagged.get(subject.id);
+              return {
+                ...i,
+                title: about?.title ?? goneTitle,
+                course: about?.course ?? null,
+                action,
+                write,
+                run: run && {
+                  id: subject.id,
+                  agentId: run.agentId,
+                  openApprovals: run.openApprovals,
+                },
+                connection: connection && {
+                  integrationKey: connection.integrationKey,
+                },
+                shortMinutes:
+                  subject.kind === "work"
+                    ? (plan.proposal.shortfalls.find(
+                        (s) => s.workId === subject.id,
+                      )?.shortMinutes ?? null)
+                    : null,
+              };
+            },
+          ),
           briefings: briefings.map((b) => ({
             ...b,
             approvals: b.approvals.map((actionId) => {

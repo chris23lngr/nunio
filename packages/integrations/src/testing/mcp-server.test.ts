@@ -222,9 +222,19 @@ describe("fake MCP server", () => {
     }).catch(() => {});
 
     expect(server.tokenRequests).toEqual([
-      { grantType: "authorization_code", clientId, resource: server.mcpUrl },
-      { grantType: "refresh_token", clientId, resource: server.mcpUrl },
-      { grantType: "refresh_token", clientId },
+      {
+        grantType: "authorization_code",
+        clientId,
+        authMethod: "none",
+        resource: server.mcpUrl,
+      },
+      {
+        grantType: "refresh_token",
+        clientId,
+        authMethod: "none",
+        resource: server.mcpUrl,
+      },
+      { grantType: "refresh_token", clientId, authMethod: "none" },
     ]);
     expect(server.revocations).toEqual([
       { token: provider.saved!.refresh_token, clientId },

@@ -1,6 +1,7 @@
 /**
  * Integrations, Connections, and Destination executors.
  */
+
 export { createActionArgs } from "./action-args.js";
 export {
   type Catalog,
@@ -19,6 +20,7 @@ export {
   type EmailCheck,
   type EmailConnect,
   type EmailLogin,
+  type EmailReconnect,
   type FolderListing,
   type ToolMode,
 } from "./connections.js";

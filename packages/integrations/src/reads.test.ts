@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { openMcpReads } from "./reads.js";
-import { tokenFrom } from "./testing/access-token.js";
+import { fixedAccess, tokenFrom } from "./testing/access-token.js";
 import type { FakeMcpServer } from "./testing.js";
 import { startFakeMcpServer } from "./testing.js";
 
@@ -25,7 +25,11 @@ const callsTo = (tool: string) =>
 
 function session(fakes = true) {
   return openMcpReads(
-    async () => ({ mcpUrl: fake.mcpUrl, transport: "http", accessToken }),
+    fixedAccess(async () => ({
+      mcpUrl: fake.mcpUrl,
+      transport: "http",
+      accessToken,
+    })),
     { fakes },
   );
 }
@@ -204,11 +208,11 @@ describe("reading through a legacy SSE server", () => {
 
   it("falls back to SSE when the server has no Streamable HTTP", async () => {
     const reads = openMcpReads(
-      async () => ({
+      fixedAccess(async () => ({
         mcpUrl: sse.mcpUrl,
         transport: "http",
         accessToken: sseToken,
-      }),
+      })),
       { fakes: true },
     );
 
@@ -225,11 +229,11 @@ describe("reading through a legacy SSE server", () => {
 
   it("opens a new stream for its one retry after the stream dropped", async () => {
     const reads = openMcpReads(
-      async () => ({
+      fixedAccess(async () => ({
         mcpUrl: sse.mcpUrl,
         transport: "sse",
         accessToken: sseToken,
-      }),
+      })),
       { fakes: true, timeoutMs: 1_000 },
     );
     const before = sseCalls("notes.read");
@@ -258,6 +262,74 @@ describe("reading through a legacy SSE server", () => {
   });
 });
 
+describe("a refused sign-in", () => {
+  it("fails a plain 403 as the service refusing the request, leaving the Connection Connected", async () => {
+    const server = await scriptedServer(() => ({ status: 403, headers: {} }));
+    const access = fixedAccess(async () => ({
+      mcpUrl: server.mcpUrl,
+      transport: "http",
+      accessToken,
+    }));
+    const reads = openMcpReads(access, { fakes: true });
+
+    const read = await reads.read(
+      "notes.read",
+      { id: "note-1" },
+      { signal: signal() },
+    );
+    await reads.close();
+    await server.stop();
+
+    expect(read).toEqual({
+      outcome: "failed",
+      text: "The service refused the request (HTTP 403).",
+    });
+    expect(access.refusals).toEqual([]);
+  });
+
+  it("sets Needs reconnection on a 403 insufficient_scope, and on a 401 that survives one refresh", async () => {
+    const scope = fixedAccess(async () => ({
+      mcpUrl: fake.mcpUrl,
+      transport: "http",
+      accessToken,
+    }));
+    fake.script("notes.read", { kind: "http", status: 403 });
+    const scoped = openMcpReads(scope, { fakes: true });
+    const refused = await scoped.read(
+      "notes.read",
+      { id: "note-1" },
+      { signal: signal() },
+    );
+    await scoped.close();
+
+    const unauthorized = fixedAccess(async () => ({
+      mcpUrl: fake.mcpUrl,
+      transport: "http",
+      accessToken,
+    }));
+    fake.script(
+      "notes.read",
+      { kind: "http", status: 401 },
+      { kind: "http", status: 401 },
+    );
+    const session = openMcpReads(unauthorized, { fakes: true });
+    const twice = await session.read(
+      "notes.read",
+      { id: "note-1" },
+      { signal: signal() },
+    );
+    await session.close();
+
+    for (const read of [refused, twice])
+      expect(read).toMatchObject({
+        outcome: "failed",
+        needsReconnection: true,
+      });
+    expect(scope.refusals).toEqual(["insufficient_scope"]);
+    expect(unauthorized.refusals).toEqual(["unauthorized"]);
+  });
+});
+
 describe("waiting before a retry", () => {
   it("has every read that waited on opening honour the Retry-After the service named", async () => {
     const server = await scriptedServer(() => ({
@@ -265,7 +337,11 @@ describe("waiting before a retry", () => {
       headers: { "retry-after": "10" },
     }));
     const reads = openMcpReads(
-      async () => ({ mcpUrl: server.mcpUrl, transport: "http", accessToken }),
+      fixedAccess(async () => ({
+        mcpUrl: server.mcpUrl,
+        transport: "http",
+        accessToken,
+      })),
       { fakes: true },
     );
 
@@ -300,7 +376,11 @@ describe("waiting before a retry", () => {
         : result(message.id, { content: [{ type: "text", text: "Notiz" }] });
     });
     const reads = openMcpReads(
-      async () => ({ mcpUrl: server.mcpUrl, transport: "http", accessToken }),
+      fixedAccess(async () => ({
+        mcpUrl: server.mcpUrl,
+        transport: "http",
+        accessToken,
+      })),
       { fakes: true },
     );
 
@@ -325,7 +405,11 @@ describe("a read's deadline", () => {
       return { status: 405 };
     });
     const reads = openMcpReads(
-      async () => ({ mcpUrl: server.mcpUrl, transport: "http", accessToken }),
+      fixedAccess(async () => ({
+        mcpUrl: server.mcpUrl,
+        transport: "http",
+        accessToken,
+      })),
       { fakes: true, timeoutMs: 600 },
     );
 

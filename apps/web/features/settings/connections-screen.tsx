@@ -10,6 +10,7 @@ import { integrationQueries } from "./api/integration-queries";
 import { EmailConnectDialog } from "./components/email-connect-dialog";
 import { foldersLine } from "./components/folder-chips";
 import { OAuthConnectDialog } from "./components/oauth-connect-dialog";
+import { ReconnectButton } from "./components/reconnect-button";
 import { SettingGroup } from "./components/setting-group";
 import { SettingsNavigation } from "./components/settings-navigation";
 import { StateBadge } from "./components/state-badge";
@@ -65,6 +66,7 @@ export function ConnectionsScreen({
                     {connected.map((integration) => (
                       <ConnectedRow
                         key={integration.key}
+                        apiOrigin={apiOrigin}
                         integration={integration}
                       />
                     ))}
@@ -143,7 +145,13 @@ function readsLine(connection: NonNullable<Integration["connection"]>) {
   return parts.join(" · ");
 }
 
-function ConnectedRow({ integration }: { integration: Integration }) {
+function ConnectedRow({
+  apiOrigin,
+  integration,
+}: {
+  apiOrigin: string;
+  integration: Integration;
+}) {
   const connection = integration.connection!;
   const line = readsLine(connection);
   return (
@@ -164,12 +172,20 @@ function ConnectedRow({ integration }: { integration: Integration }) {
         )}
       </div>
       <StateBadge state={connection.state} />
-      <Link
-        href={`/settings/connections/${integration.key}`}
-        className={buttonVariants({ variant: "ghost" })}
-      >
-        Verwalten
-      </Link>
+      {connection.state === "needs_reconnection" ? (
+        <ReconnectButton
+          apiOrigin={apiOrigin}
+          integration={integration}
+          accountLabel={connection.accountLabel}
+        />
+      ) : (
+        <Link
+          href={`/settings/connections/${integration.key}`}
+          className={buttonVariants({ variant: "ghost" })}
+        >
+          Verwalten
+        </Link>
+      )}
     </li>
   );
 }

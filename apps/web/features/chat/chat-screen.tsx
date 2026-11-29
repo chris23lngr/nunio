@@ -138,7 +138,8 @@ export function ChatScreen({
   const integrations = useQuery(integrationQueries(apiOrigin));
   // The student's Connections, which a Chat reads only once switched on for it.
   const connectionOptions = (integrations.data ?? []).flatMap(
-    ({ key, name, connection }) => (connection ? [{ key, name }] : []),
+    ({ key, name, connection }) =>
+      connection ? [{ key, name, state: connection.state }] : [],
   );
   const switchConnections = useMutation(
     setChatConnections(apiOrigin, id ?? ""),

@@ -219,7 +219,8 @@ const readRefusals: Record<string, string> = {
 
 /**
  * A step's reads through one Connection, as one line with each tool's calls, such as
- * "E-Mail · Mails durchsuchen 3× · Mail lesen 1×", and under it the calls that failed or were refused.
+ * "E-Mail · Mails durchsuchen 3× · Mail lesen 1×", plus "Neu verbinden nötig" once the Connection was found to Need
+ * reconnection, and under it the calls that failed or were refused.
  */
 function describeIntegrationRead(
   entry: Extract<VerlaufEntry, { type: "integration_read" }>,
@@ -236,6 +237,7 @@ function describeIntegrationRead(
     title: [
       entry.integration.name,
       ...entry.tools.map((tool) => `${tool.label} ${calls(tool)}×`),
+      ...(entry.needsReconnection ? ["Neu verbinden nötig"] : []),
     ].join(" · "),
     details: entry.tools.flatMap((tool) => [
       ...(tool.failed ? [`${tool.label}: ${tool.failed}× fehlgeschlagen`] : []),

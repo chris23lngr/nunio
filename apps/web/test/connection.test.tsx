@@ -88,12 +88,13 @@ const folders = [
   { path: "Sent", name: "Sent", specialUse: "\\Sent", preselected: false },
 ];
 
-function renderConnection(integrationKey: string) {
+function renderConnection(integrationKey: string, returnedError?: string) {
   return render(
     <TestProviders>
       <ConnectionScreen
         apiOrigin={api.origin}
         integrationKey={integrationKey}
+        returnedError={returnedError}
       />
     </TestProviders>,
   );
@@ -336,4 +337,25 @@ test("says so when the student has no such Connection", async () => {
   expect(
     await screen.findByText("Diese Verbindung gibt es nicht mehr."),
   ).toBeTruthy();
+});
+
+test("shows Neu verbinden nötig with Neu anmelden in the header, and why a Reconnect with another account changed nothing", async () => {
+  api.route("GET", "/api/me/connections/testnotizen", () =>
+    Response.json({
+      ...testnotizen,
+      connection: { ...testnotizen.connection, state: "needs_reconnection" },
+    }),
+  );
+  renderConnection("testnotizen", "account_mismatch");
+
+  const header = within(
+    await screen.findByRole("region", { name: "Testnotizen" }),
+  );
+  expect(header.getByText("Neu verbinden nötig")).toBeTruthy();
+  expect(header.getByRole("button", { name: "Neu anmelden" })).toBeTruthy();
+  expect(screen.getByRole("alert").textContent).toBe(
+    "Du hast dich mit einem anderen Konto angemeldet. Melde dich mit Leas Lernnotizen an; die Verbindung bleibt unverändert.",
+  );
+  // Its tools and settings stay as they were.
+  expect(screen.getByRole("combobox", { name: "Seite anlegen" })).toBeTruthy();
 });

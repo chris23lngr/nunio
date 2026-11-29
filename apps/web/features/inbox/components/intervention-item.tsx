@@ -8,6 +8,7 @@ import {
   Clock,
   GitCompare,
   Hourglass,
+  Unplug,
 } from "lucide-react";
 import Link from "next/link";
 import { chatHref } from "@/features/chat/chat-routes";
@@ -52,6 +53,12 @@ const kinds: Record<
     detail: "nunio versucht es nicht von selbst noch einmal.",
     goTo: { label: "Im Plan nachsehen", href: "/plan" },
   },
+  reconnect: {
+    icon: Unplug,
+    tile: "bg-warning-50 text-warning-700",
+    detail:
+      "Bis du dich neu anmeldest, nutzen Chats und Agents diese Verbindung nicht. Deine Einstellungen bleiben.",
+  },
 };
 
 /**
@@ -90,8 +97,19 @@ export function InterventionItem({
   onClose: (as: "acknowledged" | "dismissed") => void;
 }) {
   const heading = headingOf(i);
-  const { icon: Icon, tile, ...shown } = kinds[i.kind];
-  const { detail, goTo } = i.write ? writeShown(i.kind, i.write) : shown;
+  const { icon: Icon, tile } = kinds[i.kind];
+  // A Connection is settled on its own page, once it still exists; an Integration write in its Chat.
+  const { detail, goTo } = i.write
+    ? writeShown(i.kind, i.write)
+    : i.kind === "reconnect"
+      ? {
+          detail: kinds[i.kind].detail,
+          goTo: i.connection && {
+            label: "Neu anmelden",
+            href: `/settings/connections/${encodeURIComponent(i.connection.integrationKey)}`,
+          },
+        }
+      : kinds[i.kind];
   const meta =
     i.kind === "run_approvals"
       ? [kindAs[i.kind], i.title, i.course]

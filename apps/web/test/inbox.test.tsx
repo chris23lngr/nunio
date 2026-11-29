@@ -355,6 +355,41 @@ test("an Agent Run's Intervention names its Agent and how many Approvals wait, a
   ).toBeTruthy();
 });
 
+test("a Connection's Intervention reads ‹Integration› neu verbinden and leads to Neu anmelden on its page", async () => {
+  api.route("GET", "/api/me/inbox", () =>
+    Response.json({
+      interventions: [
+        {
+          ...expired,
+          kind: "reconnect",
+          title: "E-Mail",
+          course: null,
+          action: null,
+          run: null,
+          connection: { integrationKey: "email" },
+        },
+      ],
+      notices: [],
+      briefings: [],
+    }),
+  );
+  renderInbox();
+
+  const item = within(await openPanel()).getByRole("article", {
+    name: "E-Mail neu verbinden",
+  });
+  expect(
+    within(item).getByText(
+      "Bis du dich neu anmeldest, nutzen Chats und Agents diese Verbindung nicht. Deine Einstellungen bleiben.",
+    ),
+  ).toBeTruthy();
+  expect(
+    within(item)
+      .getByRole("link", { name: "Neu anmelden" })
+      .getAttribute("href"),
+  ).toBe("/settings/connections/email");
+});
+
 test("a lapsed Intervention says it no longer applies and cannot be closed", async () => {
   api.route("GET", "/api/me/inbox", () =>
     Response.json({

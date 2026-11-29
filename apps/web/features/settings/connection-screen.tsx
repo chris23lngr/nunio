@@ -38,6 +38,7 @@ import {
 } from "./api/connection";
 import { integrationQueries } from "./api/integration-queries";
 import { FolderChips, foldersLine } from "./components/folder-chips";
+import { ReconnectButton } from "./components/reconnect-button";
 import { SettingGroup } from "./components/setting-group";
 import { SettingsNavigation } from "./components/settings-navigation";
 import { StateBadge } from "./components/state-badge";
@@ -85,16 +86,33 @@ const folderRefusals: Record<FolderRefusal["error"], string> = {
   server_refused: "nunio erreicht dein Postfach gerade nicht.",
 };
 
+/** Why a Reconnect at the vendor didn't change the Connection, as the callback named it. */
+function reconnectFailure(reason: string, detail: ConnectionDetail) {
+  switch (reason) {
+    case "cancelled":
+      return `Du hast die Anmeldung bei ${detail.name} abgebrochen. Es wurde nichts geändert.`;
+    case "account_mismatch":
+      return `Du hast dich mit einem anderen Konto angemeldet. Melde dich mit ${detail.connection.accountLabel} an; die Verbindung bleibt unverändert.`;
+    case "expired":
+      return "Die Anmeldung ist abgelaufen oder wurde in einem anderen Fenster begonnen. Versuch es noch einmal.";
+    default:
+      return `Die Anmeldung bei ${detail.name} hat nicht geklappt. Es wurde nichts geändert.`;
+  }
+}
+
 /**
- * A Connection's page (#289): its header, every tool nunio classified grouped by class, each grantable write tool's
- * Nachfragen / Immer erlaubt, and Email's folders.
+ * A Connection's page (#289): its header with "Neu anmelden" when it Needs reconnection, every tool nunio classified
+ * grouped by class, each grantable write tool's Nachfragen / Immer erlaubt, and Email's folders.
  */
 export function ConnectionScreen({
   apiOrigin,
   integrationKey,
+  returnedError,
 }: {
   apiOrigin: string;
   integrationKey: string;
+  /** Back from a vendor after a Reconnect that didn't work: why. */
+  returnedError?: string;
 }) {
   const query = useQuery(connectionQuery(apiOrigin, integrationKey));
   const detail = query.data;
@@ -147,7 +165,12 @@ export function ConnectionScreen({
           )}
           {detail && (
             <>
-              <ConnectionHeader detail={detail} />
+              <ConnectionHeader apiOrigin={apiOrigin} detail={detail} />
+              {returnedError && (
+                <p role="alert" className="text-sm text-destructive-700">
+                  {reconnectFailure(returnedError, detail)}
+                </p>
+              )}
               {detail.kind === "email" && (
                 <EmailFolders
                   apiOrigin={apiOrigin}
@@ -186,7 +209,13 @@ export function ConnectionScreen({
   );
 }
 
-function ConnectionHeader({ detail }: { detail: ConnectionDetail }) {
+function ConnectionHeader({
+  apiOrigin,
+  detail,
+}: {
+  apiOrigin: string;
+  detail: ConnectionDetail;
+}) {
   return (
     <section
       aria-label={detail.name}
@@ -208,6 +237,13 @@ function ConnectionHeader({ detail }: { detail: ConnectionDetail }) {
         </p>
       </div>
       <StateBadge state={detail.connection.state} />
+      {detail.connection.state === "needs_reconnection" && (
+        <ReconnectButton
+          apiOrigin={apiOrigin}
+          integration={detail}
+          accountLabel={detail.connection.accountLabel}
+        />
+      )}
     </section>
   );
 }

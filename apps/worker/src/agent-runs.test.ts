@@ -3153,23 +3153,122 @@ describe("an Agent's Run reading through its Connections (#300)", () => {
     ]);
   });
 
-  it("offers no tools of a Connection that needs reconnection, and none of an Agent with every tool off", async () => {
+  it("offers no tools of an Agent with every tool off", async () => {
     const off = await started();
     await connect(off.studentId, "testnotizen");
     await run(off);
-    const reconnect = await started();
-    await connect(reconnect.studentId, "testnotizen", "needs_reconnection");
-    expect(
-      await turnOn(reconnect, [
-        { integrationKey: "testnotizen", tools: ["notes.search"] },
-      ]),
-    ).toBe("ok");
-    await run(reconnect);
 
     for (const names of toolNames)
       expect(names.some((name) => name.startsWith("testnotizen__"))).toBe(
         false,
       );
+  });
+
+  /** The system message of each model step, as the model got it. */
+  const systemPrompts = () =>
+    prompts.map((prompt) =>
+      JSON.stringify(
+        (prompt as { role: string; content: unknown }[]).find(
+          (message) => message.role === "system",
+        ),
+      ),
+    );
+
+  it("leaves out the tools of a Connection that Needs reconnection without Pausing, names it in a fixed system line, and flags it once in the Verlauf", async () => {
+    const s = await started();
+    await connect(s.studentId, "testnotizen", "needs_reconnection");
+    expect(
+      await turnOn(s, [
+        { integrationKey: "testnotizen", tools: ["notes.search"] },
+      ]),
+    ).toBe("ok");
+    script = [readPlan, () => says("Notizen konnte ich nicht prüfen.")];
+
+    expect(await run(s)).toEqual({ status: "done" });
+
+    for (const names of toolNames)
+      expect(names.some((name) => name.startsWith("testnotizen__"))).toBe(
+        false,
+      );
+    expect(systemPrompts()).toHaveLength(2);
+    for (const system of systemPrompts())
+      expect(system).toContain(
+        "Unavailable: the student's Connection to Testnotizen needs reconnection, so its tools are left out.",
+      );
+    expect(await agents.view(s.p, s.agentId)).toMatchObject({
+      state: "active",
+      pausedBy: null,
+    });
+    expect(await integrationEntries(s)).toEqual([
+      {
+        type: "integration_read",
+        at: expect.any(Date),
+        step: 1,
+        integration: { key: "testnotizen", name: "Testnotizen" },
+        tools: [],
+        needsReconnection: true,
+      },
+    ]);
+  });
+
+  it("sets Needs reconnection when a read's sign-in is refused, flags that step's reads and leaves the tools out of the next step", async () => {
+    const { s, connectionId } = await readingAgent();
+    // Without a refresh token, a 401 has nothing to refresh with: only signing in again helps.
+    fake.script("notes.search", { kind: "http", status: 401 });
+    script = [
+      () => calls("testnotizen__notes_search", { query: "Projekt" }),
+      () => says("Notizen konnte ich nicht prüfen."),
+    ];
+
+    expect(await run(s)).toEqual({ status: "done" });
+
+    expect(
+      await admin.connection.findUniqueOrThrow({
+        where: { id: connectionId },
+        select: { state: true, stateCause: true },
+      }),
+    ).toEqual({ state: "needs_reconnection", stateCause: "unauthorized" });
+    expect(JSON.stringify(prompts[1])).toContain(
+      "This Connection needs reconnection",
+    );
+    expect(toolNames[1]!.some((name) => name.startsWith("testnotizen__"))).toBe(
+      false,
+    );
+    expect(systemPrompts()[1]).toContain(
+      "the student's Connection to Testnotizen needs reconnection",
+    );
+    expect(await integrationEntries(s)).toEqual([
+      {
+        type: "integration_read",
+        at: expect.any(Date),
+        step: 1,
+        integration: { key: "testnotizen", name: "Testnotizen" },
+        tools: [
+          {
+            name: "notes.search",
+            label: "Notizen durchsuchen",
+            answered: 0,
+            failed: 1,
+            refused: {},
+          },
+        ],
+        needsReconnection: true,
+      },
+    ]);
+    // One Intervention tells the student, whatever the Run did after.
+    expect(
+      (await outreach.inbox(s.p)).interventions.filter(
+        (i) => i.kind === "reconnect",
+      ),
+    ).toMatchObject([
+      {
+        state: "open",
+        connection: {
+          integrationKey: "testnotizen",
+          integrationName: "Testnotizen",
+        },
+      },
+    ]);
   });
 
   it("reads in its step through one session per Connection, records the reads per step and Connection, and seals what follows under the Connection", async () => {
@@ -3217,6 +3316,7 @@ describe("an Agent's Run reading through its Connections (#300)", () => {
             refused: {},
           },
         ],
+        needsReconnection: false,
       },
       {
         type: "integration_read",
@@ -3232,6 +3332,7 @@ describe("an Agent's Run reading through its Connections (#300)", () => {
             refused: {},
           },
         ],
+        needsReconnection: false,
       },
     ]);
     // A step that read only through Connections has no other read entry.
@@ -3431,6 +3532,7 @@ describe("an Agent's Run reading through its Connections (#300)", () => {
             refused: {},
           },
         ],
+        needsReconnection: false,
       },
     ]);
     expect(await activity.run(s.p, s.agentId, s.runId)).toMatchObject({

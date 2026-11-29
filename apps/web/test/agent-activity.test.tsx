@@ -1018,14 +1018,15 @@ test("a Run under way when nunio made its Agent from an earlier delegation reads
   ]);
 });
 
-test("the Verlauf shows a step's reads through a Connection as one entry with each tool's calls, and those that failed or were refused", async () => {
+test("the Verlauf shows a step's reads through a Connection as one entry with each tool's calls, those that failed or were refused, and Neu verbinden nötig", async () => {
   const run = listed("r-1", 60, "done");
-  const reads = (step: number, tools: object[]) => ({
+  const reads = (step: number, tools: object[], needsReconnection = false) => ({
     type: "integration_read",
     at: run.startedAt,
     step,
     integration: { key: "email", name: "E-Mail" },
     tools,
+    needsReconnection,
   });
   api.route("GET", "/api/me/agents/a-1/runs", () =>
     Response.json({ runs: [run], nextCursor: null }),
@@ -1059,6 +1060,7 @@ test("the Verlauf shows a step's reads through a Connection as one entry with ea
               refused: { run_cap: 2 },
             },
           ]),
+          reads(3, [], true),
         ],
       }),
     ),
@@ -1075,5 +1077,7 @@ test("the Verlauf shows a step's reads through a Connection as one entry with ea
     expect.stringMatching(
       /UhrE-Mail · Mail lesen 3×Mail lesen: 1× fehlgeschlagenMail lesen: 2× abgelehnt, Limit für diesen Lauf erreicht$/,
     ),
+    // A step that left out a Connection that Needs reconnection.
+    expect.stringMatching(/UhrE-Mail · Neu verbinden nötig$/),
   ]);
 });
