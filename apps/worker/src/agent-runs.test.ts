@@ -3021,6 +3021,7 @@ describe("an Agent's Run reading through its Connections (#300)", () => {
         stateCause: state === "connected" ? null : "login_failed",
         accountLabel:
           integrationKey === "email" ? "lea@uni.test" : "Leas Notizen",
+        folders: integrationKey === "email" ? ["INBOX"] : [],
         keyVersion: wrapped.version,
         keyCiphertext: wrapped.ciphertext,
       },
@@ -3130,9 +3131,14 @@ describe("an Agent's Run reading through its Connections (#300)", () => {
 
     await run(s);
 
-    // notes.read is off; writes come with Agent writes (#301), and Email's reads with its read slice (#292).
+    // notes.read is off, and writes come with Agent writes (#301).
     expect(toolNames).toEqual([
-      [...reads, "createStudyBlocks", "testnotizen__notes_search"].sort(),
+      [
+        ...reads,
+        "createStudyBlocks",
+        "email__email_search",
+        "testnotizen__notes_search",
+      ].sort(),
     ]);
     expect(toolNames.flat().some((name) => name.includes("submit"))).toBe(
       false,

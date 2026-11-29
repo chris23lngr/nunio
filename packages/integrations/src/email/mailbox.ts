@@ -1,6 +1,8 @@
 import { isIP } from "node:net";
+import type { ImapFlowOptions } from "imapflow";
 import { ImapFlow } from "imapflow";
 import nodemailer from "nodemailer";
+import { isReadableFolder } from "./folders.js";
 import type { MailServer } from "./providers.js";
 import type { Lookup, MailTls } from "./servers.js";
 import { MailServerRefused, mailTls, resolvePublicHost } from "./servers.js";
@@ -48,7 +50,7 @@ const CONNECTION_TIMEOUT = 15_000;
 type EndpointRefusal = { ok: false; reason: "port_refused" | "server_refused" };
 
 /** Holds a server to the port rule and checks its host's address is public right before nunio connects to it. */
-async function mailEndpoint(
+export async function mailEndpoint(
   kind: "imap" | "smtp",
   server: MailServer,
   { fakes, lookup }: { fakes: boolean; lookup?: Lookup },
@@ -150,12 +152,17 @@ export async function loginToMailbox({
   return { ok: true, folders };
 }
 
-/** Logs in to IMAP and lists the selectable folders, INBOX first; null when connecting or logging in fails. */
-async function imapFolders(
+/**
+ * An IMAP client for the endpoint nunio checked: it connects to the checked address and verifies the certificate
+ * against the host name. Not yet connected.
+ */
+export function imapClient(
   username: string,
   password: string,
   imapAt: MailEndpoint,
-): Promise<MailFolder[] | null> {
+  /** Where the client logs, every command it sends included; a test seam. */
+  logger: ImapFlowOptions["logger"] = false,
+): ImapFlow {
   const imap = new ImapFlow({
     host: imapAt.address,
     port: imapAt.port,
@@ -167,17 +174,34 @@ async function imapFolders(
     connectionTimeout: CONNECTION_TIMEOUT,
     greetingTimeout: CONNECTION_TIMEOUT,
     socketTimeout: CONNECTION_TIMEOUT * 2,
-    logger: false,
+    logger,
   });
-  // A failed connection also reports itself as an "error" event; the rejected promise below handles it.
+  // A failed connection also reports itself as an "error" event; the rejected promise handles it.
   imap.on("error", () => {});
+  return imap;
+}
+
+/** Logs in to IMAP and lists the selectable folders, INBOX first; null when connecting or logging in fails. */
+async function imapFolders(
+  username: string,
+  password: string,
+  imapAt: MailEndpoint,
+): Promise<MailFolder[] | null> {
+  const imap = imapClient(username, password, imapAt);
   try {
     await imap.connect();
     const listed = await imap.list();
+    // Other users' and shared folders aren't the student's to hand to nunio.
+    const { other, shared } = imap.namespaces ?? {};
+    const foreign = [...(other || []), ...(shared || [])].map((n) => n.prefix);
     await imap.logout();
     return (
       listed
-        .filter((folder) => !folder.flags.has("\\Noselect"))
+        .filter(
+          (folder) =>
+            !folder.flags.has("\\Noselect") &&
+            isReadableFolder(folder.path, foreign),
+        )
         .map((folder) => ({
           path: folder.path,
           name: folder.name,
