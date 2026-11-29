@@ -8,6 +8,7 @@ import {
   StaleApprovalError,
   UnknownActionError,
 } from "@nunio/delegation";
+import type { Connections } from "@nunio/integrations";
 import { waitUntil } from "@vercel/functions";
 import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 import type { Context } from "hono";
@@ -383,6 +384,7 @@ async function withActions(
     ? await c.get("artifacts").list(p, {})
     : [];
   const now = new Date();
+  const connections = new Map<string, ReturnType<Connections["read"]>>();
   return Promise.all(
     messages.map(async (message) => ({
       ...message,
@@ -406,8 +408,6 @@ async function withActions(
           };
           if (part.type === "tool-integrationCall") {
             const { key: _, ...shown } = part;
-            // A card asked before Grants could be set from it offers none.
-            shown.tool = { ...shown.tool, grantable: !!shown.tool.grantable };
             // Its tool arguments are sealed, and opened only for the card that asks the student (ADR-0010).
             const intent =
               record && asked?.status === "awaiting_approval"
@@ -417,6 +417,11 @@ async function withActions(
               intent?.kind === "integration.call" ? intent.arguments : null;
             return {
               ...shown,
+              // As the catalog has the tool now: one reclassified since the card was asked offers no grant.
+              tool: {
+                ...shown.tool,
+                grantable: await grantable(c, p, part, connections),
+              },
               input: {},
               action: asked
                 ? {
@@ -594,14 +599,20 @@ const Decision = z.discriminatedUnion("decision", [
 ]);
 type Decision = z.infer<typeof Decision>;
 
-/** Whether a card's write may be Immer erlaubt now: a write tool of the student's Connection that nunio lets be granted. */
+/**
+ * Whether a card's write may be Immer erlaubt now: a write tool of the student's Connection that nunio lets be granted.
+ * `read` holds each Connection already read, by its Integration's key, so a Chat's cards read each once.
+ */
 async function grantable(
   c: Context<AppBindings>,
   p: Principal,
   part: Extract<ChatPart, { approvalId: string }>,
+  read = new Map<string, ReturnType<Connections["read"]>>(),
 ) {
   if (part.type !== "tool-integrationCall") return false;
-  const connection = await c.get("connections").read(p, part.integration.key);
+  const key = part.integration.key;
+  if (!read.has(key)) read.set(key, c.get("connections").read(p, key));
+  const connection = await read.get(key);
   const mode = connection?.tools.find(
     (tool) => tool.name === part.tool.name,
   )?.mode;

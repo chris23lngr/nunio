@@ -84,7 +84,9 @@ export function answerError(reason?: string) {
           ? "Dieser Chat oder eine verwendete Quelle ist nicht mehr verfügbar."
           : reason === "model_unavailable"
             ? "Dieses Modell ist nicht mehr verfügbar."
-            : "Die Antwort wurde unterbrochen. Deine Nachricht bleibt erhalten.",
+            : reason === "not_grantable"
+              ? "„Künftig immer erlauben“ ist für dieses Werkzeug nicht mehr möglich. Nimm die Freigabe ohne an oder lehne sie ab."
+              : "Die Antwort wurde unterbrochen. Deine Nachricht bleibt erhalten.",
     reason,
   );
 }

@@ -4,8 +4,8 @@ import type { Artifacts } from "@nunio/artifacts";
 import type { PrismaClient } from "@nunio/db";
 import type { Delegation, Principal, Transaction } from "@nunio/delegation";
 import { maxGrantedWrites, withOwner } from "@nunio/delegation";
-import type { IntegrationReads, ToolClass } from "@nunio/integrations";
-import { isGrantable, offeredDefinition } from "@nunio/integrations";
+import type { IntegrationReads } from "@nunio/integrations";
+import { offeredDefinition } from "@nunio/integrations";
 import type { SourceKeys } from "@nunio/keys";
 import type {
   Citation,
@@ -434,10 +434,6 @@ export function createChats({
                 { name: tool.name, definition },
               ),
               definitionHash: tool.definitionHash,
-              grantable: isGrantable({
-                class: tool.class as ToolClass,
-                chatOnly: tool.chatOnly,
-              }),
             };
           }),
     );

@@ -21,7 +21,6 @@ const createPage: WritableTool = {
     inputSchema: { type: "object" },
   },
   definitionHash: "pin-1",
-  grantable: true,
 };
 
 const p = { kind: "student", studentId: "student-1" } as Principal;
@@ -85,7 +84,6 @@ describe("the write tools of a Chat's Connections", () => {
           name: "notes.create_page",
           label: "Seite anlegen",
           headlineArgument: "title",
-          grantable: true,
         },
       },
       notes: [],

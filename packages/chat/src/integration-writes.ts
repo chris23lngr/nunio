@@ -15,14 +15,12 @@ export interface WritableTool extends Omit<ReadableTool, "integration"> {
   headlineArgument: string | null;
   /** The hash of the pinned definition the model is shown, which the call is asked under. */
   definitionHash: string;
-  /** Whether its card may offer "künftig immer erlauben": a plain write, never an always-asked or Chat-only one. */
-  grantable: boolean;
 }
 
 /** What the student sees of a write taken in the turn on its Connection's Grant, without asking. */
 export type IntegrationWriteOutput = {
   integration: IntegrationCallPart["integration"];
-  tool: Omit<IntegrationCallPart["tool"], "grantable">;
+  tool: IntegrationCallPart["tool"];
   /** Taken "ohne Nachfrage (Immer erlaubt)". */
   granted: true;
   /** Where the gate left it; refused after an Unconfirmed write of the turn, or for a key performed before. */
@@ -161,10 +159,7 @@ export function integrationWriteTools(
       proposals.set(toolCallId, {
         kind: "integration.call",
         args,
-        shown: {
-          ...shown,
-          tool: { ...shown.tool, grantable: writableTool.grantable },
-        },
+        shown,
         notes: [],
       });
       return { type: "user-approval" };

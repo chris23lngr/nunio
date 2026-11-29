@@ -14915,6 +14915,60 @@ describe("a Chat reading through its Connections (#291)", () => {
       expect(await modeOf(chat.headers, "notes.share")).toBe("always_asks");
     });
 
+    it("shows a card's „künftig immer erlauben“ as the catalog has the tool now, not as when it was asked", async () => {
+      const chat = await readingChat("lea-grant-reclassified");
+      const { parts } = await askToWrite(chat, [
+        "testnotizen__notes_create_page",
+        pageTitled("Woche 1"),
+      ]);
+      const [card] = parts.filter(
+        (part) => part.type === "tool-integrationCall",
+      );
+      expect(card!.tool!.grantable).toBe(true);
+      // Reclassified as always asked after the card was shown.
+      await admin.integrationTool.update({
+        where: {
+          integrationKey_name: {
+            integrationKey: "testnotizen",
+            name: "notes.create_page",
+          },
+        },
+        data: { class: "write_always_asked" },
+      });
+
+      try {
+        const reopened = (await (
+          await app.request(`${apiOrigin}/api/me/chats/${chat.chatId}`, {
+            headers: chat.headers,
+          })
+        ).json()) as { messages: { parts: Part[] }[] };
+        const shown = reopened.messages
+          .flatMap((message) => message.parts)
+          .find((part) => part.type === "tool-integrationCall");
+        expect(shown!.tool!.grantable).toBe(false);
+      } finally {
+        await seedIntegrationCatalog(admin, fake);
+      }
+    });
+
+    it("ignores another student's Grant on the same tool", async () => {
+      const before = callsTo("notes.create_page");
+      const other = await readingChat("lea-grant-other-student");
+      await setMode(other.headers, "notes.create_page", "always_allowed");
+      const chat = await readingChat("lea-grant-own-student");
+
+      const { parts } = await askToWrite(chat, [
+        "testnotizen__notes_create_page",
+        pageTitled("Woche 1"),
+      ]);
+
+      expect(parts.map((part) => part.type)).toContain("tool-integrationCall");
+      expect(parts.map((part) => part.type)).not.toContain(
+        "tool-integrationWrite",
+      );
+      expect(callsTo("notes.create_page")).toBe(before);
+    });
+
     it("never runs a step again once it sent a write, even when the provider rate-limits it", async () => {
       const before = callsTo("notes.create_page");
       const chat = await readingChat("lea-granted-no-retry");

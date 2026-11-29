@@ -111,7 +111,10 @@ export function IntegrationApprovalCard({
           <Button
             size="sm"
             disabled={busy}
-            onClick={() => onDecide(always ? "grant" : "approve")}
+            // A tick from before the tool stopped being grantable no longer counts.
+            onClick={() =>
+              onDecide(always && tool.grantable ? "grant" : "approve")
+            }
           >
             {busy && <LoaderCircle className="motion-safe:animate-spin" />}
             {busy ? "Wird gespeichert …" : "Annehmen"}
