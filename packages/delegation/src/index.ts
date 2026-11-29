@@ -3,11 +3,13 @@
  */
 
 export {
+  type AgentConnectionTools,
   type AgentForm,
   type Agents,
   type AgentTrigger,
   checkTrigger,
   createAgents,
+  isAgentTool,
   type PausedBy,
   type Schedules,
 } from "./agents.js";
@@ -31,6 +33,7 @@ export {
   runCaps,
 } from "./decision.js";
 export {
+  type ActionArgs,
   type ActionOutcome,
   type ActionRecord,
   type Approve,
@@ -39,6 +42,7 @@ export {
   DelegationUnavailable,
   type Deny,
   type Executor,
+  type ExecutorResult,
   type Executors,
   type HistoryQuery,
   KeyConflictError,

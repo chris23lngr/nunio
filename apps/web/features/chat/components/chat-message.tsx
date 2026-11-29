@@ -15,7 +15,7 @@ import type { ChatUIMessage } from "../api/chat-queries";
 import { messageText } from "../api/chat-queries";
 import { ArtifactCard } from "./artifact-card";
 import { MessageActions } from "./message-actions";
-import { ProposalOutcome } from "./proposal-outcome";
+import { IntegrationWriteOutcome, ProposalOutcome } from "./proposal-outcome";
 import type { ToolPart } from "./tool-steps";
 import { ToolSteps } from "./tool-steps";
 
@@ -50,8 +50,11 @@ export const ChatMessage = memo(function ChatMessage({
   const steps = message.parts.filter((part): part is ToolPart =>
     part.type.startsWith("tool-"),
   );
-  const proposals = steps.filter((part) =>
-    part.type.startsWith("tool-propose"),
+  // A saved Integration write is kept under one type, whatever the model called its tool.
+  const proposals = steps.filter(
+    (part) =>
+      part.type.startsWith("tool-propose") ||
+      part.type === "tool-integrationCall",
   );
   // An answer with nothing streamed yet shows the waiting line.
   const waiting = !student && !saved && !text && !reasoning;
@@ -129,13 +132,22 @@ export const ChatMessage = memo(function ChatMessage({
           )}
         {!student &&
           !withdrawn &&
-          proposals.map((part) => (
-            <ProposalOutcome
-              key={part.toolCallId}
-              saved={saved?.proposals?.[part.toolCallId]}
-              sending={sending}
-            />
-          ))}
+          proposals.map((part) => {
+            const proposal = saved?.proposals?.[part.toolCallId];
+            return proposal?.type === "tool-integrationCall" ? (
+              <IntegrationWriteOutcome
+                key={part.toolCallId}
+                saved={proposal}
+                sending={sending}
+              />
+            ) : (
+              <ProposalOutcome
+                key={part.toolCallId}
+                saved={proposal}
+                sending={sending}
+              />
+            );
+          })}
         {saved && (
           <MessageActions
             createdAt={saved.createdAt}
