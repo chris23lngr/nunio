@@ -4,6 +4,7 @@ import type { WritableTool } from "./integration-writes.js";
 import { integrationWriteTools } from "./integration-writes.js";
 import type { Proposal } from "./proposals.js";
 import { createTurn } from "./turn.js";
+import { turnStops } from "./turn-stops.js";
 
 const createPage: WritableTool = {
   connectionId: "connection-1",
@@ -38,6 +39,7 @@ function gate(outcome: ActionOutcome | null) {
         },
       },
       keyFor: (toolCallId: string) => `chat-1:answer-1:${toolCallId}`,
+      stops: turnStops(undefined, { stepMs: 60_000 }),
     },
   };
 }

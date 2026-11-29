@@ -3,7 +3,7 @@ import type { Answerer } from "@nunio/ai";
 import type { Artifacts } from "@nunio/artifacts";
 import type { PrismaClient } from "@nunio/db";
 import type { Delegation, Principal, Transaction } from "@nunio/delegation";
-import { withOwner } from "@nunio/delegation";
+import { maxGrantedWrites, withOwner } from "@nunio/delegation";
 import type { IntegrationReads, ToolClass } from "@nunio/integrations";
 import { isGrantable, offeredDefinition } from "@nunio/integrations";
 import type { SourceKeys } from "@nunio/keys";
@@ -42,6 +42,8 @@ import {
 import { retryRateLimited } from "./retry.js";
 import { searchTool } from "./search.js";
 import { createTurn } from "./turn.js";
+import type { TurnStops } from "./turn-stops.js";
+import { turnStops } from "./turn-stops.js";
 
 /** Whether a tool call waits for the student: approval asked, and not yet answered. */
 function awaitsApproval(messages: readonly ModelMessage[]) {
@@ -68,6 +70,34 @@ const toolNameOf = (proposal: Extract<ChatPart, { approvalId: string }>) =>
 
 /** At most this many model steps answer one question; the last one must answer (ADR-0019). */
 const maxSteps = 6;
+
+/** How long one model step may take, not counting the writes it waits on (ADR-0028). */
+const stepMs = 120_000;
+/** How long a step may wait on one write at most: the gate's 60 s for it, then recording it. */
+const writeMs = 70_000;
+
+/** nunio's line ending an answer cut short after a write, which is saved so the write shows with it (ADR-0028). */
+export const cutShortLine =
+  "Die Antwort wurde hier abgebrochen. Was nunio bis dahin ausgeführt hat, steht oben.";
+
+/**
+ * The answer's parts as saved: every write taken on a Grant shown, even one whose output never streamed because its
+ * step failed, and nunio's line last when the turn was cut short.
+ */
+function savedParts(
+  parts: ChatPart[],
+  performed: readonly Extract<ChatPart, { type: "tool-integrationWrite" }>[],
+  cutShort: boolean,
+): ChatPart[] {
+  const shown = new Set(
+    parts.flatMap((part) => ("toolCallId" in part ? [part.toolCallId] : [])),
+  );
+  return [
+    ...parts,
+    ...performed.filter((write) => !shown.has(write.toolCallId)),
+    ...(cutShort ? [{ type: "text" as const, text: cutShortLine }] : []),
+  ];
+}
 
 export type ChatMessage = {
   id: string;
@@ -111,6 +141,7 @@ export function createChats({
   artifacts,
   understanding,
   startArtifactRun,
+  stepTimeoutMs = stepMs,
 }: {
   db: PrismaClient;
   keys: SourceKeys;
@@ -124,6 +155,8 @@ export function createChats({
   understanding: Pick<Understanding, "levels">;
   /** Starts an Artifact's Run, which then makes it; an API adapter over Temporal. */
   startArtifactRun: (runId: string) => Promise<void>;
+  /** How long one model step may take, not counting the writes it waits on; a test seam. */
+  stepTimeoutMs?: number;
 }) {
   const derived = createDerivedText(keys);
   async function resolve(p: Principal, citations: Citation[]) {
@@ -445,6 +478,9 @@ export function createChats({
     p: Principal,
     chatId: string,
     answerId: string = randomUUID(),
+    stops: Pick<TurnStops, "write"> = turnStops(undefined, {
+      stepMs: stepTimeoutMs,
+    }),
   ) {
     const [history, timeZone, { readable, writable }] = await Promise.all([
       earlier(p, chatId),
@@ -518,6 +554,7 @@ export function createChats({
       p,
       delegation,
       keyFor,
+      stops,
     });
     const approve = approveProposal(turn, {
       plan,
@@ -565,6 +602,7 @@ export function createChats({
       started,
       closeReads: reads.close,
       dispatched: writes.dispatched,
+      performed: writes.performed,
     };
   }
   /** The saved answers of a Chat, newest first, with their parts opened. */
@@ -615,8 +653,16 @@ export function createChats({
         write?: (chunk: UIMessageChunk) => void;
         /** The ID for the recorded answer, when the caller already shows it. */
         id?: string;
+        /**
+         * The decisions sent a write: the report then runs to its end whatever the request does, and is saved cut
+         * short if its step fails, so the write shows with it (ADR-0028).
+         */
+        wrote?: boolean;
+        /** When the report must end; after a write it is then saved cut short. */
+        deadline?: AbortSignal;
       } = {},
     ) {
+      const signal = options.wrote ? undefined : options.signal;
       const [setUp, ...proposals] = await Promise.all([
         turnFor(p, chatId),
         ...outcomes.map((o) => this.proposal(p, chatId, o.approvalId)),
@@ -665,9 +711,11 @@ export function createChats({
             (deadline) =>
               definitely(() =>
                 answerer.step(input, {
-                  signal: options.signal
-                    ? AbortSignal.any([deadline, options.signal])
-                    : deadline,
+                  signal: AbortSignal.any([
+                    deadline,
+                    ...(signal ? [signal] : []),
+                    ...(options.deadline ? [options.deadline] : []),
+                  ]),
                   write: (chunk) => {
                     chunks.push(chunk);
                     options.write?.(chunk);
@@ -675,10 +723,23 @@ export function createChats({
                 }),
               ),
           ),
-        options.signal,
+        signal,
+      ).catch((error: unknown) => {
+        if (!options.wrote) throw error;
+        console.error(
+          JSON.stringify({
+            msg: "chat report cut short after a write",
+            error: String(error),
+          }),
+        );
+        return null;
+      });
+      if (stepped?.status === "refused" && !options.wrote) return stepped;
+      const parts = savedParts(
+        await partsFrom(chunks, new Set(), () => undefined),
+        [],
+        stepped?.status !== "ok",
       );
-      if (stepped.status === "refused") return stepped;
-      const parts = await partsFrom(chunks, new Set(), () => undefined);
       const text = parts
         .flatMap((part) => (part.type === "text" ? [part.text] : []))
         .join("\n\n");
@@ -937,9 +998,13 @@ export function createChats({
         ids?: { question: string; answer: string };
         /** Called with how long each step took, in milliseconds. */
         onStep?: (step: AskStep, ms: number) => void;
+        /** When the turn must end, even after a write: it is then saved cut short. */
+        deadline?: AbortSignal;
       } = {},
     ) {
       options.signal?.throwIfAborted();
+      // The request stops the turn only until it sends a write; from then on it runs to its end (ADR-0028).
+      const stops = turnStops(options.signal, { stepMs: stepTimeoutMs });
       let started = performance.now();
       const step = (name: AskStep) => {
         const now = performance.now();
@@ -948,7 +1013,7 @@ export function createChats({
       };
       // Fixed before the first step, as every write the turn asks is keyed by it.
       const id = options.ids?.answer ?? randomUUID();
-      const setUp = await turnFor(p, chatId, id);
+      const setUp = await turnFor(p, chatId, id, stops);
       step("history");
       if (!setUp) return { status: "gone" } as const;
       const {
@@ -962,6 +1027,7 @@ export function createChats({
         started: artifact,
         closeReads,
         dispatched,
+        performed,
       } = setUp;
       const messages: ModelMessage[] = [
         ...history.turns.flatMap((turn): ModelMessage[] => [
@@ -976,10 +1042,12 @@ export function createChats({
         chunks.push(chunk);
         options.write?.(chunk);
       };
+      /** A step failed or was refused after the turn sent a write: the answer is saved as far as it got. */
+      let cutShort = false;
       // Each Connection read in the turn has its session open until the model is done.
       try {
         for (let n = 1; ; n++) {
-          options.signal?.throwIfAborted();
+          stops.signal.throwIfAborted();
           const input = {
             messages,
             tools,
@@ -988,6 +1056,7 @@ export function createChats({
           };
           // A step that sent a write is never run again, or the write would be sent twice.
           const sent = dispatched();
+          const own = stops.step();
           const stepped = await retryRateLimited(
             () =>
               delegation.meter(
@@ -996,47 +1065,81 @@ export function createChats({
                 (deadline) =>
                   definitely(() =>
                     answerer.step(input, {
-                      signal: options.signal
-                        ? AbortSignal.any([deadline, options.signal])
-                        : deadline,
+                      signal: AbortSignal.any([
+                        deadline,
+                        own.signal,
+                        stops.signal,
+                        ...(options.deadline ? [options.deadline] : []),
+                      ]),
                       write,
                     }),
                   ),
+                // The step's own time is `own`; this also covers the writes it may wait on.
+                { timeoutMs: stepTimeoutMs + maxGrantedWrites * writeMs },
               ),
-            options.signal,
+            stops.signal,
             () => dispatched() === sent,
-          );
+          )
+            .catch(async (error: unknown) => {
+              // A write still out when its step failed is waited for, so the answer shows how it went.
+              await stops.settled();
+              if (!stops.wrote()) throw error;
+              console.error(
+                JSON.stringify({
+                  msg: "chat answer cut short after a write",
+                  error: String(error),
+                }),
+              );
+              return null;
+            })
+            .finally(own.done);
           const refusal = turn.refusal();
           if (refusal === "gone") return { status: "gone" } as const;
-          if (refusal) return { status: "refused", reason: refusal } as const;
-          if (stepped.status === "refused") return stepped;
-          messages.push(...stepped.value.messages);
-          // A proposal waits for the student, so the turn ends with it; its call has no result to send on.
-          if (stepped.value.finishReason === "stop" || awaitsApproval(messages))
+          if (stepped?.status === "ok" && !refusal) {
+            messages.push(...stepped.value.messages);
+            // A proposal waits for the student, so the turn ends with it; its call has no result to send on.
+            if (
+              stepped.value.finishReason === "stop" ||
+              awaitsApproval(messages)
+            )
+              break;
+            continue;
+          }
+          if (stops.wrote()) {
+            cutShort = true;
             break;
+          }
+          if (refusal) return { status: "refused", reason: refusal } as const;
+          // Before any write a failed step threw, so only a refused one is left.
+          return stepped as Extract<typeof stepped, { status: "refused" }>;
         }
       } finally {
+        await stops.settled();
         await closeReads();
       }
       step("generation");
-      options.signal?.throwIfAborted();
+      stops.signal.throwIfAborted();
       // Each proposal is asked under the key it was given when the model made it, once the answer is saved.
       const asked = [...keys].map(([toolCallId, key]) => ({
         toolCallId,
         key,
         proposal: proposals.get(toolCallId)!,
       }));
-      const parts = await partsFrom(
-        chunks,
-        new Set(turn.citations.map((citation) => citation.tag)),
-        (toolCallId) => {
-          const found = asked.find((a) => a.toolCallId === toolCallId);
-          if (!found) return undefined;
-          const { key, proposal } = found;
-          return proposal.kind === "integration.call"
-            ? { type: "tool-integrationCall", key, ...proposal.shown }
-            : { key, notes: proposal.notes };
-        },
+      const parts = savedParts(
+        await partsFrom(
+          chunks,
+          new Set(turn.citations.map((citation) => citation.tag)),
+          (toolCallId) => {
+            const found = asked.find((a) => a.toolCallId === toolCallId);
+            if (!found) return undefined;
+            const { key, proposal } = found;
+            return proposal.kind === "integration.call"
+              ? { type: "tool-integrationCall", key, ...proposal.shown }
+              : { key, notes: proposal.notes };
+          },
+        ),
+        performed(),
+        cutShort,
       );
       const text = parts
         .flatMap((part) => (part.type === "text" ? [part.text] : []))
@@ -1114,8 +1217,15 @@ export function createChats({
       if (recorded === "conflict") return { status: "conflict" } as const;
       if (!recorded) return { status: "gone" } as const;
       // After the answer, so a failed turn leaves no card behind (ADR-0019 amendment). The gate may still refuse,
-      // say for a block Locked meanwhile; the card then shows no Action.
-      for (const { key, proposal } of asked)
+      // say for a block Locked meanwhile; the card then shows no Action. One cut short with its step has no card.
+      const carded = new Set(
+        parts.flatMap((part) =>
+          "approvalId" in part ? [part.toolCallId] : [],
+        ),
+      );
+      for (const { key, proposal } of asked.filter((a) =>
+        carded.has(a.toolCallId),
+      ))
         await delegation
           .perform(p, {
             key,

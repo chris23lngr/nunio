@@ -86,7 +86,6 @@ export function causesOf({
   };
   actions: readonly {
     id: string;
-    kind?: string;
     status: string;
     refusal: string | null;
     agentId?: string | null;
@@ -120,8 +119,6 @@ export function causesOf({
       ]),
     ...actions
       .filter((a) => !a.agentId || !pausedForCourses.includes(a.agentId))
-      // The Inbox shows Plan Actions only; an Integration write is resolved on its own card (#298).
-      .filter((a) => a.kind !== "integration.call")
       .flatMap((a): Cause[] => {
         if (
           a.status === "refused" &&

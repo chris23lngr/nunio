@@ -1596,6 +1596,70 @@ test("an Action nunio could not confirm is asked about first, and the answer is 
   expect(screen.queryByRole("region", { name: "Nicht bestätigt" })).toBeNull();
 });
 
+test("an Integration write nunio could not confirm is asked about at the composer before any card, from the Chat", async () => {
+  let unconfirmed = [
+    {
+      actionId: "action-9",
+      integration: {
+        key: "testnotizen",
+        name: "Testnotizen",
+        logo: "/integrations/testnotizen.svg",
+      },
+      tool: {
+        name: "notes.create_page",
+        label: "Seite anlegen",
+        headlineArgument: "title",
+      },
+      // Its answer was shredded with its Connection; the write stays to resolve.
+      arguments: null,
+    },
+  ];
+  api.route("GET", "/api/me/chats/chat-1", () =>
+    Response.json({
+      id: "chat-1",
+      courses: [],
+      messages: [
+        {
+          id: "answer-2",
+          role: "assistant",
+          text: "Vorschlag.",
+          parts: [
+            { type: "text", text: "Vorschlag." },
+            blockProposal("2", "awaiting_approval", null),
+          ],
+          createdAt: "2026-11-10T09:48:00Z",
+          citations: [],
+          model: null,
+        },
+      ],
+      unconfirmed,
+    }),
+  );
+  const resolved: unknown[] = [];
+  api.route("POST", "/api/me/actions/action-9/resolve", async (request) => {
+    resolved.push(await request.json());
+    unconfirmed = [];
+    return Response.json({});
+  });
+  mount("chat-1");
+  await chatLoaded();
+  const asked = await screen.findByRole("region", { name: "Nicht bestätigt" });
+  within(asked).getByRole("heading", {
+    name: "Ist „Seite anlegen“ in Testnotizen passiert?",
+  });
+  within(asked).getByText("Inhalt aus einer getrennten Verbindung");
+  expect(screen.queryByRole("region", { name: "Vorschlag prüfen" })).toBeNull();
+
+  await userEvent
+    .setup()
+    .click(within(asked).getByRole("button", { name: "Ist nicht passiert" }));
+
+  expect(
+    await screen.findByRole("region", { name: "Vorschlag prüfen" }),
+  ).toBeTruthy();
+  expect(resolved).toEqual([{ resolution: "did_not_happen" }]);
+});
+
 test("the keyboard follows the cards: each new card focuses its first button, and sending returns to the composer", async () => {
   const answer = {
     id: "answer-1",

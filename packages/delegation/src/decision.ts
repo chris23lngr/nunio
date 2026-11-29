@@ -28,7 +28,9 @@ export type Refusal =
   /** An Integration Action's Connection Needs reconnection. */
   | "needs_reconnection"
   /** An Integration tool nunio doesn't offer now (unclassified, removed, blocked or not a write), or a Chat-only one in a Run. */
-  | "tool_unavailable";
+  | "tool_unavailable"
+  /** A Chat turn's write after one of its writes became Unconfirmed: the turn takes no further write (ADR-0028). */
+  | "unconfirmed";
 
 /** What the Plan's rules (`plan.check`) refuse a Study Block for: an Agent is refused these in every mode. */
 export type PlanRefusal = Extract<
@@ -131,6 +133,8 @@ export interface Snapshot<K extends Kind = Kind> {
   connectionGrant?: { id: string } | null;
   /** The Integration writes the Chat turn already dispatched on a Grant. */
   grantedWrites?: number;
+  /** For a Chat's Integration Action, whether another write of its turn is Unconfirmed. */
+  turnUnconfirmed?: boolean;
 }
 
 export type Decision =
@@ -208,6 +212,8 @@ function decideIntegration(s: Snapshot<"integration.call">): Decision {
   // A new call made against a definition nunio no longer has reviewed; an asked one goes by its fingerprint.
   if (!s.approval && s.intent.args.pinHash !== tool.definitionHash)
     return refuse("tool_unavailable");
+  // So the model can't retry a write that may have happened, and none waits on a service that didn't answer.
+  if (s.turnUnconfirmed) return refuse("unconfirmed");
   const approved = answered(s);
   if (approved || s.approval) return approved ?? { outcome: "await_approval" };
   const grant = s.connectionGrant;

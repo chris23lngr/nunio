@@ -2538,6 +2538,87 @@
           "task"
         ]
       },
+      "UnconfirmedWrite": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/IntegrationWrite"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "actionId": {
+                "type": "string"
+              },
+              "arguments": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": {},
+                "description": "Every argument it was sent with, to show as plain text; null once its Connection is Disconnected, which shreds them."
+              }
+            },
+            "required": [
+              "actionId",
+              "arguments"
+            ]
+          }
+        ]
+      },
+      "IntegrationWrite": {
+        "type": "object",
+        "properties": {
+          "integration": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "logo": {
+                "type": "string",
+                "description": "The path of its logo in the web app."
+              }
+            },
+            "required": [
+              "key",
+              "name",
+              "logo"
+            ]
+          },
+          "tool": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "The server's own tool name."
+              },
+              "label": {
+                "type": "string",
+                "description": "nunio's German label."
+              },
+              "headlineArgument": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The argument shown first."
+              }
+            },
+            "required": [
+              "name",
+              "label",
+              "headlineArgument"
+            ]
+          }
+        },
+        "required": [
+          "integration",
+          "tool"
+        ]
+      },
       "Plan": {
         "type": "object",
         "properties": {
@@ -6027,7 +6108,33 @@
                 "type": "null"
               }
             ],
-            "description": "The Action it is about, as it stands now."
+            "description": "The Plan Action it is about, as it stands now; null for an Integration write."
+          },
+          "write": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/IntegrationWrite"
+              },
+              {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "chatId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The Chat that made it, where it is resolved; null for a Run's."
+                  }
+                },
+                "required": [
+                  "chatId"
+                ]
+              }
+            ],
+            "description": "The Integration write it is about, as nunio names it; null for other kinds."
           },
           "shortMinutes": {
             "type": [
@@ -6087,6 +6194,7 @@
           "title",
           "course",
           "action",
+          "write",
           "shortMinutes",
           "run",
           "raisedAt",
@@ -11065,13 +11173,21 @@
                       "items": {
                         "$ref": "#/components/schemas/ChatMessage"
                       }
+                    },
+                    "unconfirmed": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/UnconfirmedWrite"
+                      },
+                      "description": "The Chat's Integration writes nunio could not confirm, oldest first; the student resolves each at the composer."
                     }
                   },
                   "required": [
                     "id",
                     "courses",
                     "connections",
-                    "messages"
+                    "messages",
+                    "unconfirmed"
                   ]
                 }
               }

@@ -41,6 +41,8 @@ export class DelegationUnavailable extends Error {
 
 export interface Clock {
   now(): Date;
+  /** A signal that aborts once `ms` have passed: how long the gate waits for an executor; a test seam. */
+  timeout?(ms: number): AbortSignal;
 }
 
 /**
@@ -252,6 +254,8 @@ export interface HistoryQuery {
   ids?: string[];
   /** The Actions asked under these keys, such as a Chat answer's `chatId:messageId:n`. */
   keys?: string[];
+  /** The Actions whose key starts so, such as a Chat's `chatId:`. */
+  keyPrefix?: string;
   runId?: string;
   agentId?: string;
   status?: ActionRecord["status"];
@@ -809,7 +813,9 @@ export function createGate({
         },
         {
           idempotencyKey: job.idempotencyKey,
-          signal: AbortSignal.timeout(executeTimeoutMs),
+          signal:
+            clock.timeout?.(executeTimeoutMs) ??
+            AbortSignal.timeout(executeTimeoutMs),
         },
       );
     } catch {
@@ -883,8 +889,8 @@ export function createGate({
   };
 
   /**
-   * `perform`, and `performGranted` with `grantedOnly`: then anything but a dispatch on a Grant records nothing and
-   * answers null.
+   * `perform`, and `performGranted` with `grantedOnly`: then anything but a dispatch on a Grant, or a refusal after
+   * an Unconfirmed write of the turn, records nothing and answers null.
    */
   async function performAs(
     p: Principal,
@@ -979,6 +985,18 @@ export function createGate({
           },
         });
       }
+      // A Chat turn's writes share `chatId:answerId:`: once one of them is Unconfirmed, the turn takes no further write.
+      const turnUnconfirmed =
+        !run &&
+        parsed.kind === "integration.call" &&
+        (await tx.action.count({
+          where: {
+            kind: "integration.call",
+            status: "unconfirmed",
+            key: { startsWith: key.slice(0, key.lastIndexOf(":") + 1) },
+            NOT: { key },
+          },
+        })) > 0;
       // When a free-text Agent's new Task would be due, which Automatisch asks for within the next 24 hours.
       let taskDue: Date | null = null;
       if (agent && subject && parsed.kind === "task.create") {
@@ -1034,6 +1052,7 @@ export function createGate({
         inRun: Boolean(run),
         connectionGrant,
         grantedWrites,
+        turnUnconfirmed,
         approval: existing?.approval
           ? {
               id: existing.approval.id,
@@ -1046,9 +1065,11 @@ export function createGate({
             }
           : null,
       });
+      // A turn's write refused after an Unconfirmed one is recorded, so its model is told and no card asks for it.
       if (
         grantedOnly &&
-        !(decision.outcome === "dispatch" && "grantId" in decision.authority)
+        !(decision.outcome === "dispatch" && "grantId" in decision.authority) &&
+        !(decision.outcome === "refuse" && decision.reason === "unconfirmed")
       )
         return { outcome: null } as const;
       // Asking keeps the record as it is: an unanswered request stays open with what the student was shown.
@@ -1178,7 +1199,8 @@ export function createGate({
 
     /**
      * Performs an Integration Action only on its Connection's Grant, as a Chat's write runs in its turn without a card.
-     * When the gate would ask or refuse instead, nothing is recorded and it answers null: the call is then asked.
+     * When the gate would ask or refuse instead, nothing is recorded and it answers null: the call is then asked. Only
+     * a write after an Unconfirmed one of its turn is refused here, as `unconfirmed`, since asking it would be refused.
      */
     performGranted: (
       p: Principal,
@@ -1364,6 +1386,7 @@ export function createGate({
           where: {
             ...(q.ids && { id: { in: q.ids } }),
             ...(q.keys && { key: { in: q.keys } }),
+            ...(q.keyPrefix && { key: { startsWith: q.keyPrefix } }),
             ...(q.runId && { runId: q.runId }),
             ...(q.status && { status: q.status }),
             ...(q.agentId && {

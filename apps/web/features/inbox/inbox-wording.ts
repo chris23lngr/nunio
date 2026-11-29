@@ -31,9 +31,14 @@ export function actionOf(action: Intervention["action"]) {
   }[action.kind];
 }
 
+/** What an Integration write does, such as "„Seite anlegen“ in Testnotizen". */
+export const writeOf = (write: NonNullable<Intervention["write"]>) =>
+  `${quoted(write.tool.label)} in ${write.integration.name}`;
+
 export function headingOf({
   kind,
   action,
+  write,
   title,
   shortMinutes,
   run,
@@ -47,9 +52,10 @@ export function headingOf({
       ? `Nicht mehr knapp: ${title}`
       : `${hours(shortMinutes)} fehlen für ${title}`;
   if (kind === "disagreement") return `Quellen widersprechen sich zu ${title}`;
+  const what = write ? writeOf(write) : actionOf(action);
   return kind === "approval_expired"
-    ? `Freigabe abgelaufen: ${actionOf(action)}`
-    : `nunio konnte nicht bestätigen: ${actionOf(action)}`;
+    ? `Freigabe abgelaufen: ${what}`
+    : `nunio konnte nicht bestätigen: ${what}`;
 }
 
 /** Each kind's label in an Intervention's meta line. */

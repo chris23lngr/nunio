@@ -823,4 +823,35 @@ describe("decideAction for an Integration Action", () => {
       expect(decideAction({ ...call, ...changes })).toEqual(expected);
     });
   });
+
+  describe("after an Unconfirmed write in the same Chat turn (ADR-0028)", () => {
+    const after = { turnUnconfirmed: true };
+
+    it.each<[string, Partial<Snapshot>, object]>([
+      [
+        "refuses a granted write",
+        { ...after, connectionGrant: { id: "grant-1" }, grantedWrites: 1 },
+        refuse("unconfirmed"),
+      ],
+      ["refuses a write it would ask", after, refuse("unconfirmed")],
+      [
+        "refuses a write the student approved",
+        { ...after, approval: approved },
+        refuse("unconfirmed"),
+      ],
+      [
+        "still refuses a Connection that Needs reconnection as such",
+        {
+          ...after,
+          subject: {
+            ...connected,
+            connection: { state: "needs_reconnection" },
+          },
+        },
+        refuse("needs_reconnection"),
+      ],
+    ])("%s", (_, changes, expected) => {
+      expect(decideAction({ ...call, ...changes })).toEqual(expected);
+    });
+  });
 });

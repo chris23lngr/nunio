@@ -15,8 +15,8 @@ const waiting = (proposal: SavedProposal) =>
   !!proposal.action.fingerprint;
 
 /**
- * The oldest approved proposal nunio could not confirm took effect, which the student settles before any batch. An
- * Unconfirmed Integration write gets its own card later (#298).
+ * The oldest approved Plan proposal nunio could not confirm took effect, which the student settles before any batch.
+ * The Chat's Unconfirmed Integration writes come from the Chat itself, as they outlive a Disconnected answer.
  */
 export function oldestUnconfirmed(
   messages: ChatUIMessage[],

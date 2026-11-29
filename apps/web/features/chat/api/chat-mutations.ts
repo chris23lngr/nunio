@@ -36,6 +36,7 @@ export function createChat(apiOrigin: string) {
         ).filter((course) => courseIds.includes(course.id)),
         connections: [...connections].sort(),
         messages: [],
+        unconfirmed: [],
       });
     },
   });

@@ -605,6 +605,8 @@ export const why: Record<Refusal, string> = {
   needs_reconnection:
     "the Connection needs to be reconnected by the student before it can be used",
   tool_unavailable: "nunio doesn't offer that tool now",
+  unconfirmed:
+    "an earlier write could not be confirmed, so nunio takes no further write until the student checks it",
 };
 
 /** Why an Artifact Run was not started, as the model is told. */

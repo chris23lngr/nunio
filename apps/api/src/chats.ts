@@ -8,10 +8,12 @@ import {
   StaleApprovalError,
   UnknownActionError,
 } from "@nunio/delegation";
+import { waitUntil } from "@vercel/functions";
 import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 import type { Context } from "hono";
 import type { AppBindings } from "./app.js";
 import { ActionShown, describeAction, performApproved } from "./approvals.js";
+import { IntegrationWrite, namedWrites } from "./integration-writes.js";
 import { GoneReason } from "./outcomes.js";
 
 const Provenance = z.discriminatedUnion("kind", [
@@ -446,6 +448,53 @@ async function withActions(
   );
 }
 
+/** An Integration write of the Chat nunio could not confirm, as its card at the composer shows it (ADR-0028). */
+const UnconfirmedWrite = IntegrationWrite.extend({
+  actionId: z.string(),
+  arguments: z
+    .record(z.string(), z.unknown())
+    .nullable()
+    .describe(
+      "Every argument it was sent with, to show as plain text; null once its Connection is Disconnected, which shreds them.",
+    ),
+}).openapi("UnconfirmedWrite");
+
+/**
+ * The Chat's Integration writes nunio could not confirm, oldest first, asked or granted alike. They are read from the
+ * gate, not from the answers, so they stay to resolve once a Disconnect has shredded the answer that made them.
+ */
+async function unconfirmedWrites(
+  c: Context<AppBindings>,
+  p: Principal,
+  chatId: string,
+) {
+  const delegation = c.get("delegation");
+  const records = (
+    await delegation.history(p, {
+      status: "unconfirmed",
+      keyPrefix: `${chatId}:`,
+    })
+  )
+    .filter((a) => a.kind === "integration.call" && !a.runId)
+    .reverse();
+  const named = await namedWrites(c, records);
+  return Promise.all(
+    records.flatMap((record) => {
+      const shown = named.get(record.id);
+      return shown
+        ? [
+            delegation.intentOf(p, record).then((intent) => ({
+              actionId: record.id,
+              ...shown,
+              arguments:
+                intent?.kind === "integration.call" ? intent.arguments : null,
+            })),
+          ]
+        : [];
+    }),
+  );
+}
+
 /**
  * Where a proposal's Action stands, as its card says it. Approving after expiry leaves it refused for that reason, which
  * the student knows as expired; and only the student's own report makes it failed, so a failed attempt reads as refused.
@@ -468,6 +517,23 @@ function shownStatus(record: ActionRecord, now: Date) {
 
 const stale =
   "The proposal expired or changed before the student decided, so nothing changed. Offer it again if it still fits.";
+
+/** The API function's maximum duration on Vercel: Hobby's maximum, and the project's default. */
+export const functionMaxMs = 300_000;
+/**
+ * How long a Chat turn may run. Past it, a turn that wrote is saved cut short; the rest of the function's time is
+ * for a write still in flight (the gate's 60 s and recording it) and for saving the answer (ADR-0028).
+ */
+export const turnMs = 200_000;
+
+/**
+ * Runs a Chat turn's stream to its end even once the response closed: on Vercel the function may stop then, and a
+ * turn that wrote must still be saved (ADR-0028). Writes to the closed stream are dropped; the turn keeps its chunks.
+ */
+function toTheEnd(turn: Promise<void>) {
+  waitUntil(turn.catch(() => {}));
+  return turn;
+}
 
 /** What the model is told of an approved proposal, by what the gate made of it. */
 function outcomeOf(record: ActionRecord) {
@@ -495,6 +561,8 @@ function integrationOutcomeOf(
   if (record.refusal === "approval_expired") return stale;
   if (record.status === "done")
     return `The student approved ${write}, and nunio performed it: done.${answer}`;
+  if (record.refusal === "unconfirmed")
+    return `The student approved ${write}, but nunio did not perform it: an earlier write in this answer could not be confirmed, so nunio takes no further write in it. Nothing was sent. Tell the student they can ask again once they checked.`;
   if (record.status === "refused")
     return `The student approved ${write}, but nunio did not perform it (${record.refusal ?? "refused"}). Nothing was sent.`;
   if (record.status === "failed")
@@ -561,19 +629,30 @@ async function decideOne(
         : { kind: "deny", actionId },
     );
     if (d.decision === "deny")
-      return part.type === "tool-integrationCall"
-        ? `The student declined "${part.tool.label}" in ${part.integration.name}, so nothing was sent.`
-        : "The student declined the proposal, so nothing changed.";
+      return {
+        outcome:
+          part.type === "tool-integrationCall"
+            ? `The student declined "${part.tool.label}" in ${part.integration.name}, so nothing was sent.`
+            : "The student declined the proposal, so nothing changed.",
+        wrote: false,
+      };
     const { record, outcome } = await performApproved(c, p, decided);
-    return part.type === "tool-integrationCall"
-      ? integrationOutcomeOf(part, record, outcome)
-      : outcomeOf(record);
+    if (part.type !== "tool-integrationCall")
+      return { outcome: outcomeOf(record), wrote: false };
+    return {
+      outcome: integrationOutcomeOf(part, record, outcome),
+      // Performed now, whatever its answer: the report must then be saved.
+      wrote:
+        outcome?.status === "done" ||
+        outcome?.status === "failed" ||
+        outcome?.status === "unconfirmed",
+    };
   } catch (error) {
     if (
       error instanceof StaleApprovalError ||
       error instanceof UnknownActionError
     )
-      return stale;
+      return { outcome: stale, wrote: false };
     throw error;
   }
 }
@@ -612,45 +691,53 @@ async function reportDecisions(
   if (actionIds.some((id) => !id)) return c.json({ error: "gone" }, 404);
   const answerer = await c.get("chatModels").answererFor(p, body.model);
   if (!answerer) return c.json({ error: "model_unavailable" }, 422);
+  const deadline = AbortSignal.timeout(turnMs);
   const outcomes: { approvalId: string; outcome: string }[] = [];
-  for (const [n, d] of body.decisions.entries())
-    outcomes.push({
-      approvalId: d.approvalId,
-      outcome: await decideOne(c, p, proposals[n]!, actionIds[n]!, d),
-    });
+  let wrote = false;
+  for (const [n, d] of body.decisions.entries()) {
+    const decided = await decideOne(c, p, proposals[n]!, actionIds[n]!, d);
+    outcomes.push({ approvalId: d.approvalId, outcome: decided.outcome });
+    wrote ||= decided.wrote;
+  }
   await c.get("chats").decided(p, chatId);
   const stream = createUIMessageStream({
     onError: () => "Die Antwort wurde unterbrochen. Bitte versuche es erneut.",
-    execute: async ({ writer }) => {
-      const answerId = randomUUID();
-      writer.write({ type: "start", messageId: answerId });
-      const result = await c
-        .get("chats")
-        .report(p, chatId, outcomes, answerer, {
-          signal: c.req.raw.signal,
-          write: (chunk) => writer.write(chunk),
-          id: answerId,
-        });
-      if (result.status !== "ok") {
-        writer.write({
-          type: "data-refused",
-          data: {
-            error: result.status === "refused" ? result.reason : result.status,
-          },
-          transient: true,
-        });
-        return;
-      }
-      writer.write({
-        type: "data-committed",
-        data: {
-          ...(await withActions(c, p, [result.message]))[0]!,
-          question: null,
-        },
-        transient: true,
-      });
-      writer.write({ type: "finish" });
-    },
+    execute: ({ writer }) =>
+      toTheEnd(
+        (async () => {
+          const answerId = randomUUID();
+          writer.write({ type: "start", messageId: answerId });
+          const result = await c
+            .get("chats")
+            .report(p, chatId, outcomes, answerer, {
+              signal: c.req.raw.signal,
+              write: (chunk) => writer.write(chunk),
+              id: answerId,
+              wrote,
+              deadline,
+            });
+          if (result.status !== "ok") {
+            writer.write({
+              type: "data-refused",
+              data: {
+                error:
+                  result.status === "refused" ? result.reason : result.status,
+              },
+              transient: true,
+            });
+            return;
+          }
+          writer.write({
+            type: "data-committed",
+            data: {
+              ...(await withActions(c, p, [result.message]))[0]!,
+              question: null,
+            },
+            transient: true,
+          });
+          writer.write({ type: "finish" });
+        })(),
+      ),
   });
   return createUIMessageStreamResponse({
     stream,
@@ -764,61 +851,69 @@ export function registerChatRoutes(routes: OpenAPIHono<AppBindings>) {
       if (reused) return c.json({ error: "conflict" }, 409);
       const answerer = await c.get("chatModels").answererFor(p, body.model);
       if (!answerer) return c.json({ error: "model_unavailable" }, 422);
+      const deadline = AbortSignal.timeout(turnMs);
       const stream = createUIMessageStream({
         onError: () =>
           "Die Antwort wurde unterbrochen. Bitte versuche es erneut.",
-        execute: async ({ writer }) => {
-          const answerId = randomUUID();
-          writer.write({ type: "start", messageId: answerId });
-          let outcome = "interrupted";
-          try {
-            const result = await c
-              .get("chats")
-              .ask(p, id, body.text, answerer, {
-                signal: c.req.raw.signal,
-                ids: { question: body.id, answer: answerId },
-                onStep: (step, ms) => {
-                  timing[step] = Math.round(ms);
-                },
-                write: (chunk) => {
-                  if (chunk.type === "reasoning-delta") mark("firstReasoning");
-                  if (chunk.type === "text-delta") mark("firstText");
-                  writer.write(chunk);
-                },
-              });
-            if (result.status !== "ok") {
-              writer.write({
-                type: "data-refused",
-                data: {
-                  error:
-                    result.status === "refused" ? result.reason : result.status,
-                },
-                transient: true,
-              });
-              outcome = "refused";
-              return;
-            }
-            writer.write({
-              type: "data-committed",
-              data: {
-                ...(await withActions(c, p, [result.message]))[0]!,
-                question: result.question,
-              },
-              transient: true,
-            });
-            writer.write({ type: "finish" });
-            outcome = "committed";
-          } finally {
-            console.log(
-              JSON.stringify({
-                msg: "chat answer timing",
-                outcome,
-                ...timing,
-                total: Math.round(performance.now() - started),
-              }),
-            );
-          }
-        },
+        execute: ({ writer }) =>
+          toTheEnd(
+            (async () => {
+              const answerId = randomUUID();
+              writer.write({ type: "start", messageId: answerId });
+              let outcome = "interrupted";
+              try {
+                const result = await c
+                  .get("chats")
+                  .ask(p, id, body.text, answerer, {
+                    signal: c.req.raw.signal,
+                    ids: { question: body.id, answer: answerId },
+                    deadline,
+                    onStep: (step, ms) => {
+                      timing[step] = Math.round(ms);
+                    },
+                    write: (chunk) => {
+                      if (chunk.type === "reasoning-delta")
+                        mark("firstReasoning");
+                      if (chunk.type === "text-delta") mark("firstText");
+                      writer.write(chunk);
+                    },
+                  });
+                if (result.status !== "ok") {
+                  writer.write({
+                    type: "data-refused",
+                    data: {
+                      error:
+                        result.status === "refused"
+                          ? result.reason
+                          : result.status,
+                    },
+                    transient: true,
+                  });
+                  outcome = "refused";
+                  return;
+                }
+                writer.write({
+                  type: "data-committed",
+                  data: {
+                    ...(await withActions(c, p, [result.message]))[0]!,
+                    question: result.question,
+                  },
+                  transient: true,
+                });
+                writer.write({ type: "finish" });
+                outcome = "committed";
+              } finally {
+                console.log(
+                  JSON.stringify({
+                    msg: "chat answer timing",
+                    outcome,
+                    ...timing,
+                    total: Math.round(performance.now() - started),
+                  }),
+                );
+              }
+            })(),
+          ),
       });
       return createUIMessageStreamResponse({
         stream,
@@ -888,6 +983,11 @@ export function registerChatRoutes(routes: OpenAPIHono<AppBindings>) {
             ),
             connections: ChatConnections,
             messages: z.array(Message),
+            unconfirmed: z
+              .array(UnconfirmedWrite)
+              .describe(
+                "The Chat's Integration writes nunio could not confirm, oldest first; the student resolves each at the composer.",
+              ),
           }),
           "The Chat, its fixed selection of Courses, and the Connections it may read.",
         ),
@@ -904,7 +1004,11 @@ export function registerChatRoutes(routes: OpenAPIHono<AppBindings>) {
       if (!chat) return c.json({ error: "gone" }, 404);
       const p = principal.fromSession(actor);
       return c.json(
-        { ...chat, messages: await withActions(c, p, chat.messages) },
+        {
+          ...chat,
+          messages: await withActions(c, p, chat.messages),
+          unconfirmed: await unconfirmedWrites(c, p, chat.id),
+        },
         200,
       );
     },
