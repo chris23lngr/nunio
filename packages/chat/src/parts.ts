@@ -94,16 +94,8 @@ export type IntegrationCallPart = {
   approvalId: string;
   key: string;
   integration: { key: string; name: string; logo: string };
-  /**
-   * The server's own tool name, nunio's label, the argument the card shows first, and whether the card offers
-   * "künftig immer erlauben" (absent on cards asked before it could).
-   */
-  tool: {
-    name: string;
-    label: string;
-    headlineArgument: string | null;
-    grantable?: boolean;
-  };
+  /** The server's own tool name, nunio's label, and the argument the card shows first. */
+  tool: { name: string; label: string; headlineArgument: string | null };
 };
 
 const proposalTypes = new Set([

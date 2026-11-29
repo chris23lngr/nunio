@@ -369,6 +369,20 @@ export function ChatScreen({
       if (reported)
         setMessages((current) => current.filter((m) => m.id !== reported));
       setError(failureMessage(cause));
+      // A tool that can no longer be Immer erlaubt keeps its approval, without the grant; its card shows no checkbox.
+      if (cause instanceof ChatError && cause.reason === "not_grantable")
+        setProgressed(
+          (current) =>
+            current && {
+              ...current,
+              decisions: Object.fromEntries(
+                Object.entries(current.decisions).map(([id, decision]) => [
+                  id,
+                  decision === "grant" ? "approve" : decision,
+                ]),
+              ),
+            },
+        );
       // Nothing arrived, so the batch is asked again where it stood.
       setSending((current) => (current?.arrived ? current : null));
     } finally {
