@@ -1592,6 +1592,103 @@
               "type": {
                 "type": "string",
                 "enum": [
+                  "tool-integrationWrite"
+                ]
+              },
+              "toolCallId": {
+                "type": "string"
+              },
+              "input": {
+                "type": "object",
+                "additionalProperties": {},
+                "description": "Every argument it was performed with, to show as plain text."
+              },
+              "output": {
+                "type": "object",
+                "properties": {
+                  "integration": {
+                    "type": "object",
+                    "properties": {
+                      "key": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "logo": {
+                        "type": "string",
+                        "description": "The path of its logo in the web app."
+                      }
+                    },
+                    "required": [
+                      "key",
+                      "name",
+                      "logo"
+                    ]
+                  },
+                  "tool": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "description": "The server's own tool name."
+                      },
+                      "label": {
+                        "type": "string",
+                        "description": "nunio's German label."
+                      },
+                      "headlineArgument": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "The argument shown first."
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "label",
+                      "headlineArgument"
+                    ]
+                  },
+                  "granted": {
+                    "type": "boolean",
+                    "enum": [
+                      true
+                    ],
+                    "description": "Performed in the answer without asking, on the Connection's Grant (ohne Nachfrage, Immer erlaubt)."
+                  },
+                  "outcome": {
+                    "type": "string",
+                    "enum": [
+                      "done",
+                      "failed",
+                      "unconfirmed",
+                      "refused"
+                    ]
+                  }
+                },
+                "required": [
+                  "integration",
+                  "tool",
+                  "granted",
+                  "outcome"
+                ]
+              }
+            },
+            "required": [
+              "type",
+              "toolCallId",
+              "input",
+              "output"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
                   "tool-proposeStudyBlock"
                 ]
               },
@@ -2211,12 +2308,17 @@
                       "null"
                     ],
                     "description": "The argument the card shows first."
+                  },
+                  "grantable": {
+                    "type": "boolean",
+                    "description": "Whether the card offers „künftig immer erlauben“: a plain write, never one that always asks or is Chat-only."
                   }
                 },
                 "required": [
                   "name",
                   "label",
-                  "headlineArgument"
+                  "headlineArgument",
+                  "grantable"
                 ]
               },
               "action": {
@@ -10546,6 +10648,13 @@
                                 "fingerprint": {
                                   "type": "string",
                                   "maxLength": 200
+                                },
+                                "grant": {
+                                  "type": "boolean",
+                                  "enum": [
+                                    true
+                                  ],
+                                  "description": "„künftig immer erlauben“: approves and sets the write tool to Immer erlaubt in one step; only for a grantable Integration write."
                                 }
                               },
                               "required": [
@@ -10663,7 +10772,7 @@
             }
           },
           "422": {
-            "description": "model_unavailable: the chosen Model is not offered.",
+            "description": "model_unavailable: the chosen Model is not offered. not_grantable: `grant` for a proposal whose tool can't be Immer erlaubt (a Plan proposal, a write that always asks, or a Chat-only one); nothing was decided.",
             "content": {
               "application/json": {
                 "schema": {
