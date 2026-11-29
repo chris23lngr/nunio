@@ -22,6 +22,11 @@ export type IntegrationProposal = Extract<
   SavedProposal,
   { type: "tool-integrationCall" }
 >;
+/** A write through a Connection an answer took on its Grant, without asking, with its arguments. */
+export type GrantedWrite = Extract<
+  Message["parts"][number],
+  { type: "tool-integrationWrite" }
+>;
 /** Where an Artifact an answer started stands; null if it could not be started. */
 export type ChatArtifact = Extract<
   Message["parts"][number],

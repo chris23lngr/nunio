@@ -26,6 +26,7 @@ import {
   createDelegation,
   DelegationUnavailable,
   KeyConflictError,
+  NotGrantableError,
   principal,
   StaleApprovalError,
 } from "./index.js";
@@ -1316,6 +1317,75 @@ describe("Integration Actions", () => {
       where: { id: asking.actionId },
     });
     expect(JSON.stringify(done)).not.toContain("Seite angelegt");
+  });
+
+  /** Sets the tool to Immer erlaubt: a Grant held by the Connection. */
+  const grant = (s: { studentId: string }, c: { connectionId: string }) =>
+    admin.grant.create({
+      data: {
+        id: randomUUID(),
+        studentId: s.studentId,
+        connectionId: c.connectionId,
+        toolName: "notes.create_page",
+      },
+    });
+
+  it("acts on a Connection's Grant only when offered the write as granted, never when asked to ask", async () => {
+    const s = await student();
+    const c = await connection(s);
+    await grant(s, c);
+    const { executor, performed } = fakeIntegration();
+    const g = integrationGate(executor, fakeActionArgs().actionArgs);
+
+    // As a Chat asks its cards once the answer is saved: the Grant set meanwhile doesn't send it unseen.
+    const asking = await asked(g, s, createPage(c));
+    const granted = await g.performGranted(s.p, {
+      key: `chat-9:message-3:${randomUUID()}`,
+      intent: createPage(c),
+    });
+
+    expect(asking.status).toBe("awaiting_approval");
+    expect(granted).toMatchObject({ status: "done" });
+    expect(performed).toEqual([createPage(c)]);
+  });
+
+  it("grants nothing from a card whose tool was re-reviewed under a new pin, and decides nothing", async () => {
+    const s = await student();
+    const c = await connection(s);
+    const g = integrationGate(
+      fakeIntegration().executor,
+      fakeActionArgs().actionArgs,
+    );
+    const asking = await asked(g, s, createPage(c));
+    await admin.integrationTool.update({
+      where: {
+        integrationKey_name: {
+          integrationKey: c.integrationKey,
+          name: "notes.create_page",
+        },
+      },
+      data: { definitionHash: pin2 },
+    });
+
+    await expect(
+      g.decide(s.p, {
+        kind: "approve",
+        actionId: asking.actionId,
+        fingerprint: asking.fingerprint,
+        grant: true,
+      }),
+    ).rejects.toThrow(NotGrantableError);
+
+    expect(
+      await admin.grant.count({ where: { connectionId: c.connectionId } }),
+    ).toBe(0);
+    expect(
+      (
+        await admin.approval.findFirstOrThrow({
+          where: { actionId: asking.actionId },
+        })
+      ).decision,
+    ).toBeNull();
   });
 
   it("refuses a repeated key with other tool arguments as a key conflict", async () => {

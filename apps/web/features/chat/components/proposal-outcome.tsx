@@ -12,9 +12,14 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import type { IntegrationProposal, PlanProposal } from "../api/chat-queries";
+import type {
+  GrantedWrite,
+  IntegrationProposal,
+  PlanProposal,
+} from "../api/chat-queries";
 import type { Shown } from "../proposal-wording";
 import { quoted, shortSpan } from "../proposal-wording";
+import { Arguments, headlineFirst } from "./integration-approval-card";
 
 type Action = NonNullable<PlanProposal["action"]>;
 type Tone = "done" | "neutral" | "warning";
@@ -100,12 +105,15 @@ function Row({
   title,
   meta,
   label,
+  children,
 }: {
   icon: ReactNode;
   tone: Tone;
   title: string;
   meta: ReactNode;
   label?: string;
+  /** Shown beneath its title, such as a write's arguments. */
+  children?: ReactNode;
 }) {
   return (
     <div className="flex max-w-[647px] items-center gap-2 rounded-lg bg-white px-4 py-3 font-sans outline-1 outline-base-700/15">
@@ -120,6 +128,7 @@ function Row({
       <div className="flex min-w-0 flex-1 flex-col text-sm leading-5">
         <span className="font-medium text-base-800">{title}</span>
         {meta && <span className="text-base-500">{meta}</span>}
+        {children && <div className="mt-2">{children}</div>}
       </div>
       {label && (
         <span className={cn("shrink-0 text-xs font-medium", tones[tone].label)}>
@@ -195,5 +204,37 @@ export function IntegrationWriteOutcome({
       title={saved.tool.label}
       meta={saved.integration.name}
     />
+  );
+}
+
+/** Where a write taken without asking stands, by the gate's outcome. */
+const grantedAs: Record<
+  GrantedWrite["output"]["outcome"],
+  { icon: ReactNode; label: string; tone: Tone }
+> = {
+  done: { icon: <CircleCheck />, label: "Erledigt", tone: "done" },
+  failed: { icon: <CircleX />, label: "Nicht passiert", tone: "neutral" },
+  unconfirmed: {
+    icon: <CircleHelp />,
+    label: "Nicht bestätigt",
+    tone: "warning",
+  },
+  refused: { icon: <TriangleAlert />, label: "Nicht möglich", tone: "warning" },
+};
+
+/**
+ * A write through a Connection the answer took on its Grant, without a card: its label, Integration, "ohne Nachfrage
+ * (Immer erlaubt)", how it went and every argument (#260), so nothing happens out of the student's sight.
+ */
+export function GrantedWriteOutcome({ write }: { write: GrantedWrite }) {
+  const { integration, tool, outcome } = write.output;
+  return (
+    <Row
+      {...grantedAs[outcome]}
+      title={tool.label}
+      meta={`${integration.name} · ohne Nachfrage (Immer erlaubt)`}
+    >
+      <Arguments entries={headlineFirst(write.input, tool.headlineArgument)} />
+    </Row>
   );
 }

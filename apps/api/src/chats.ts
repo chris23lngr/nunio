@@ -8,6 +8,7 @@ import {
   StaleApprovalError,
   UnknownActionError,
 } from "@nunio/delegation";
+import type { Connections } from "@nunio/integrations";
 import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 import type { Context } from "hono";
 import type { AppBindings } from "./app.js";
@@ -136,6 +137,36 @@ const Part = z
           ),
       }),
     }),
+    z.object({
+      type: z.literal("tool-integrationWrite"),
+      toolCallId: z.string(),
+      input: z
+        .record(z.string(), z.unknown())
+        .describe(
+          "Every argument it was performed with, to show as plain text.",
+        ),
+      output: z.object({
+        integration: z.object({
+          key: z.string(),
+          name: z.string(),
+          logo: z.string().describe("The path of its logo in the web app."),
+        }),
+        tool: z.object({
+          name: z.string().describe("The server's own tool name."),
+          label: z.string().describe("nunio's German label."),
+          headlineArgument: z
+            .string()
+            .nullable()
+            .describe("The argument shown first."),
+        }),
+        granted: z
+          .literal(true)
+          .describe(
+            "Performed in the answer without asking, on the Connection's Grant (ohne Nachfrage, Immer erlaubt).",
+          ),
+        outcome: z.enum(["done", "failed", "unconfirmed", "refused"]),
+      }),
+    }),
     proposalPart(
       "tool-proposeStudyBlock",
       z.object({ work: z.string(), ...times }),
@@ -179,6 +210,11 @@ const Part = z
           .string()
           .nullable()
           .describe("The argument the card shows first."),
+        grantable: z
+          .boolean()
+          .describe(
+            "Whether the card offers „künftig immer erlauben“: a plain write, never one that always asks or is Chat-only.",
+          ),
       }),
       action: z
         .object({
@@ -346,6 +382,7 @@ async function withActions(
     ? await c.get("artifacts").list(p, {})
     : [];
   const now = new Date();
+  const connections = new Map<string, ReturnType<Connections["read"]>>();
   return Promise.all(
     messages.map(async (message) => ({
       ...message,
@@ -378,6 +415,11 @@ async function withActions(
               intent?.kind === "integration.call" ? intent.arguments : null;
             return {
               ...shown,
+              // As the catalog has the tool now: one reclassified since the card was asked offers no grant.
+              tool: {
+                ...shown.tool,
+                grantable: await grantable(c, p, part, connections),
+              },
               input: {},
               action: asked
                 ? {
@@ -475,6 +517,12 @@ const Decision = z.discriminatedUnion("decision", [
       approvalId: z.string().max(200),
       decision: z.literal("approve"),
       fingerprint: z.string().max(200),
+      grant: z
+        .literal(true)
+        .optional()
+        .describe(
+          "„künftig immer erlauben“: approves and sets the write tool to Immer erlaubt in one step; only for a grantable Integration write.",
+        ),
     })
     .strict(),
   z
@@ -482,6 +530,26 @@ const Decision = z.discriminatedUnion("decision", [
     .strict(),
 ]);
 type Decision = z.infer<typeof Decision>;
+
+/**
+ * Whether a card's write may be Immer erlaubt now: a write tool of the student's Connection that nunio lets be granted.
+ * `read` holds each Connection already read, by its Integration's key, so a Chat's cards read each once.
+ */
+async function grantable(
+  c: Context<AppBindings>,
+  p: Principal,
+  part: Extract<ChatPart, { approvalId: string }>,
+  read = new Map<string, ReturnType<Connections["read"]>>(),
+) {
+  if (part.type !== "tool-integrationCall") return false;
+  const key = part.integration.key;
+  if (!read.has(key)) read.set(key, c.get("connections").read(p, key));
+  const connection = await read.get(key);
+  const mode = connection?.tools.find(
+    (tool) => tool.name === part.tool.name,
+  )?.mode;
+  return mode === "ask" || mode === "always_allowed";
+}
 
 /** Applies one decision from a card in the Chat, and says what the model is told of it. */
 async function decideOne(
@@ -492,14 +560,17 @@ async function decideOne(
   d: Decision,
 ) {
   try {
-    const decided = await c
-      .get("delegation")
-      .decide(
-        p,
-        d.decision === "approve"
-          ? { kind: "approve", actionId, fingerprint: d.fingerprint }
-          : { kind: "deny", actionId },
-      );
+    const decided = await c.get("delegation").decide(
+      p,
+      d.decision === "approve"
+        ? {
+            kind: "approve",
+            actionId,
+            fingerprint: d.fingerprint,
+            ...(d.grant && { grant: true }),
+          }
+        : { kind: "deny", actionId },
+    );
     if (d.decision === "deny")
       return part.type === "tool-integrationCall"
         ? `The student declined "${part.tool.label}" in ${part.integration.name}, so nothing was sent.`
@@ -539,6 +610,14 @@ async function reportDecisions(
     return c.json({ error: "gone" }, 404);
   if (new Set(proposals.map((proposal) => proposal!.answerId)).size > 1)
     return c.json({ error: "conflict" }, 409);
+  // Only a write nunio lets be Immer erlaubt can be granted from its card; nothing is decided otherwise.
+  for (const [n, d] of body.decisions.entries())
+    if (
+      d.decision === "approve" &&
+      d.grant &&
+      !(await grantable(c, p, proposals[n]!))
+    )
+      return c.json({ error: "not_grantable" }, 422);
   const asked = await delegation.history(p, { keys });
   const actionIds = keys.map((key) => asked.find((a) => a.key === key)?.id);
   if (actionIds.some((id) => !id)) return c.json({ error: "gone" }, 404);
@@ -668,7 +747,7 @@ export function registerChatRoutes(routes: OpenAPIHono<AppBindings>) {
         ),
         422: json(
           ErrorBody,
-          "model_unavailable: the chosen Model is not offered.",
+          "model_unavailable: the chosen Model is not offered. not_grantable: `grant` for a proposal whose tool can't be Immer erlaubt (a Plan proposal, a write that always asks, or a Chat-only one); nothing was decided.",
         ),
       },
     }),

@@ -43,6 +43,7 @@ import {
   createDelegation,
   createModelCatalog,
   DelegationUnavailable,
+  KeyConflictError,
   principal,
   withOwner,
 } from "@nunio/delegation";
@@ -14947,6 +14948,442 @@ describe("a Chat reading through its Connections (#291)", () => {
         }),
       ).toMatchObject({ status: "refused", refusal: "approval_mismatch" });
       expect(toolResults(prompts[0])[0]).toContain("approval_mismatch");
+    });
+  });
+
+  describe("writing without asking under Immer erlaubt (#296)", () => {
+    const pageTitled = (title: string) => ({ title, content: "Eigenwerte." });
+    type Part = {
+      type: string;
+      approvalId?: string;
+      input?: unknown;
+      output?: unknown;
+      tool?: { name: string; grantable?: boolean };
+      action?: { id: string; fingerprint: string; status: string } | null;
+    };
+
+    /** Sets a write tool's mode on the Connection's page, as the student does. */
+    async function setMode(
+      headers: Record<string, string>,
+      toolName: string,
+      mode: "ask" | "always_allowed",
+    ) {
+      const response = await app.request(
+        `${apiOrigin}/api/me/connections/testnotizen/tools/${toolName}`,
+        { method: "PUT", headers, body: JSON.stringify({ mode }) },
+      );
+      expect(response.status).toBe(200);
+    }
+
+    /** The tool's mode as the Connection's page shows it. */
+    async function modeOf(headers: Record<string, string>, toolName: string) {
+      const page = (await (
+        await app.request(`${apiOrigin}/api/me/connections/testnotizen`, {
+          headers,
+        })
+      ).json()) as { tools: { name: string; mode: string | null }[] };
+      return page.tools.find((tool) => tool.name === toolName)?.mode;
+    }
+
+    /** Asks in the Chat with the model making these write calls in one step; the answer's id and parts. */
+    async function askToWrite(
+      chat: { headers: Record<string, string>; chatId: string },
+      ...made: [string, unknown][]
+    ) {
+      steps.push(made.flatMap(([tool, input]) => calls(tool, input)));
+      const asked = await askInChat(
+        chat.headers,
+        chat.chatId,
+        "Lege die Seiten an.",
+      );
+      expect(asked.status).toBe(200);
+      return {
+        answerId: asked.body.id as string,
+        parts: asked.body.parts as Part[],
+      };
+    }
+
+    /** The Actions an answer's writes became, by key: `chatId:answerId:n`. */
+    const actionsOf = (chatId: string, answerId: string) =>
+      admin.action.findMany({
+        where: { key: { startsWith: `${chatId}:${answerId}:` } },
+        orderBy: { key: "asc" },
+        include: { approval: true },
+      });
+
+    /** Sends the student's decisions on an answer's cards. */
+    const decide = (
+      headers: Record<string, string>,
+      chatId: string,
+      decisions: unknown[],
+    ) =>
+      app.request(`${apiOrigin}/api/me/chats/${chatId}/messages/stream`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ decisions }),
+      });
+
+    it("writes at most 3 times per answer without asking, shows each with its arguments, then asks the rest as cards", async () => {
+      const before = callsTo("notes.create_page");
+      const chat = await readingChat("lea-granted-cap");
+      await setMode(chat.headers, "notes.create_page", "always_allowed");
+
+      const { answerId, parts } = await askToWrite(
+        chat,
+        ...[1, 2, 3, 4].map(
+          (n) =>
+            ["testnotizen__notes_create_page", pageTitled(`Woche ${n}`)] as [
+              string,
+              unknown,
+            ],
+        ),
+      );
+
+      // Three reached the service, once each; the fourth waits on its card.
+      expect(callsTo("notes.create_page") - before).toBe(3);
+      expect(fake.calls.slice(-3).map((call) => call.arguments)).toEqual([
+        pageTitled("Woche 1"),
+        pageTitled("Woche 2"),
+        pageTitled("Woche 3"),
+      ]);
+      const granted = parts.filter(
+        (part) => part.type === "tool-integrationWrite",
+      );
+      expect(granted).toEqual(
+        [1, 2, 3].map((n) =>
+          expect.objectContaining({
+            input: pageTitled(`Woche ${n}`),
+            output: {
+              integration: {
+                key: "testnotizen",
+                name: "Testnotizen",
+                logo: "/integrations/testnotizen.svg",
+              },
+              tool: {
+                name: "notes.create_page",
+                label: "Seite anlegen",
+                headlineArgument: "title",
+              },
+              granted: true,
+              outcome: "done",
+            },
+          }),
+        ),
+      );
+      const cards = parts.filter(
+        (part) => part.type === "tool-integrationCall",
+      );
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.action).toMatchObject({
+        status: "awaiting_approval",
+        arguments: pageTitled("Woche 4"),
+      });
+      const actions = await actionsOf(chat.chatId, answerId);
+      expect(
+        actions.map((a) => [a.key.split(":")[2], a.status, !!a.grantId]),
+      ).toEqual([
+        ["0", "done", true],
+        ["1", "done", true],
+        ["2", "done", true],
+        ["3", "awaiting_approval", false],
+      ]);
+      // The answer holds what was written, so it is sealed under the Connection's key.
+      const answer = await admin.chatMessage.findUniqueOrThrow({
+        where: { id: answerId },
+      });
+      expect(answer.derivedFromConnections).toEqual([chat.connectionId]);
+    });
+
+    it("counts a granted write that failed toward the answer's 3", async () => {
+      const chat = await readingChat("lea-granted-failed");
+      await setMode(chat.headers, "notes.create_page", "always_allowed");
+      fake.script("notes.create_page", {
+        kind: "tool-error",
+        message: "Seite existiert schon.",
+      });
+
+      const { answerId, parts } = await askToWrite(
+        chat,
+        ...[1, 2, 3, 4].map(
+          (n) =>
+            ["testnotizen__notes_create_page", pageTitled(`Woche ${n}`)] as [
+              string,
+              unknown,
+            ],
+        ),
+      );
+
+      expect(
+        parts
+          .filter((part) => part.type === "tool-integrationWrite")
+          .map((part) => (part.output as { outcome: string }).outcome),
+      ).toEqual(["failed", "done", "done"]);
+      const actions = await actionsOf(chat.chatId, answerId);
+      expect(actions.map((a) => a.status)).toEqual([
+        "failed",
+        "done",
+        "done",
+        "awaiting_approval",
+      ]);
+    });
+
+    it("keys inline granted and asked writes with one counter, and refuses a repeated key with other arguments", async () => {
+      const chat = await readingChat("lea-granted-keys");
+      await setMode(chat.headers, "notes.create_page", "always_allowed");
+
+      const { answerId, parts } = await askToWrite(
+        chat,
+        ["testnotizen__notes_share", { id: "note-1", email: "a@b.test" }],
+        ["testnotizen__notes_create_page", pageTitled("Woche 1")],
+        ["testnotizen__notes_create_page", pageTitled("Woche 2")],
+      );
+
+      expect(parts.map((part) => part.type)).toEqual(
+        expect.arrayContaining([
+          "tool-integrationCall",
+          "tool-integrationWrite",
+          "tool-integrationWrite",
+        ]),
+      );
+      const actions = await actionsOf(chat.chatId, answerId);
+      expect(
+        actions.map((a) => [
+          a.key.split(":")[2],
+          (a.args as { toolName: string }).toolName,
+          a.status,
+        ]),
+      ).toEqual([
+        ["0", "notes.share", "awaiting_approval"],
+        ["1", "notes.create_page", "done"],
+        ["2", "notes.create_page", "done"],
+      ]);
+      const { definitionHash } = await admin.integrationTool.findUniqueOrThrow({
+        where: {
+          integrationKey_name: {
+            integrationKey: "testnotizen",
+            name: "notes.create_page",
+          },
+        },
+      });
+      await expect(
+        delegation.performGranted(
+          principal.fromSession({ studentId: await studentId(chat.cookie) }),
+          {
+            key: `${chat.chatId}:${answerId}:1`,
+            intent: {
+              kind: "integration.call",
+              integrationKey: "testnotizen",
+              connectionId: chat.connectionId,
+              toolName: "notes.create_page",
+              pinHash: definitionHash,
+              arguments: pageTitled("Woche 9"),
+            },
+          },
+        ),
+      ).rejects.toThrow(KeyConflictError);
+    });
+
+    it("grants from a card in one step with the approval, leaving the tool's other open cards open", async () => {
+      const before = callsTo("notes.create_page");
+      const chat = await readingChat("lea-grant-card");
+      const { parts } = await askToWrite(
+        chat,
+        ["testnotizen__notes_create_page", pageTitled("Woche 1")],
+        ["testnotizen__notes_create_page", pageTitled("Woche 2")],
+      );
+      const [first, second] = parts.filter(
+        (part) => part.type === "tool-integrationCall",
+      );
+      expect(first!.tool!.grantable).toBe(true);
+      expect(await modeOf(chat.headers, "notes.create_page")).toBe("ask");
+
+      const decided = await decide(chat.headers, chat.chatId, [
+        {
+          approvalId: first!.approvalId,
+          decision: "approve",
+          fingerprint: first!.action!.fingerprint,
+          grant: true,
+        },
+      ]);
+      await sseChunks(decided);
+
+      expect(decided.status).toBe(200);
+      expect(callsTo("notes.create_page") - before).toBe(1);
+      expect(await modeOf(chat.headers, "notes.create_page")).toBe(
+        "always_allowed",
+      );
+      expect(
+        (
+          await admin.action.findUniqueOrThrow({
+            where: { id: second!.action!.id },
+          })
+        ).status,
+      ).toBe("awaiting_approval");
+
+      // The next write runs at once.
+      const next = await askToWrite(chat, [
+        "testnotizen__notes_create_page",
+        pageTitled("Woche 3"),
+      ]);
+      expect(next.parts.map((part) => part.type)).toContain(
+        "tool-integrationWrite",
+      );
+      expect(callsTo("notes.create_page") - before).toBe(2);
+    });
+
+    it("applies a mode change from the Connection's page at the next write", async () => {
+      const before = callsTo("notes.create_page");
+      const chat = await readingChat("lea-grant-mode");
+      await setMode(chat.headers, "notes.create_page", "always_allowed");
+      const granted = await askToWrite(chat, [
+        "testnotizen__notes_create_page",
+        pageTitled("Woche 1"),
+      ]);
+      expect(granted.parts.map((part) => part.type)).toContain(
+        "tool-integrationWrite",
+      );
+
+      await setMode(chat.headers, "notes.create_page", "ask");
+      const asked = await askToWrite(chat, [
+        "testnotizen__notes_create_page",
+        pageTitled("Woche 2"),
+      ]);
+
+      expect(asked.parts.map((part) => part.type)).toContain(
+        "tool-integrationCall",
+      );
+      expect(asked.parts.map((part) => part.type)).not.toContain(
+        "tool-integrationWrite",
+      );
+      expect(callsTo("notes.create_page") - before).toBe(1);
+    });
+
+    it("never grants a write that always asks: its card offers no checkbox, and the API refuses grant", async () => {
+      const chat = await readingChat("lea-grant-never");
+      const { parts } = await askToWrite(chat, [
+        "testnotizen__notes_share",
+        { id: "note-1", email: "a@b.test" },
+      ]);
+      const [card] = parts.filter(
+        (part) => part.type === "tool-integrationCall",
+      );
+      expect(card!.tool!.grantable).toBe(false);
+
+      const refused = await decide(chat.headers, chat.chatId, [
+        {
+          approvalId: card!.approvalId,
+          decision: "approve",
+          fingerprint: card!.action!.fingerprint,
+          grant: true,
+        },
+      ]);
+
+      expect(refused.status).toBe(422);
+      expect(await refused.json()).toEqual({ error: "not_grantable" });
+      expect(
+        await admin.action.findUniqueOrThrow({
+          where: { id: card!.action!.id },
+          include: { approval: true },
+        }),
+      ).toMatchObject({
+        status: "awaiting_approval",
+        approval: { decision: null },
+      });
+      expect(
+        await admin.grant.count({
+          where: { connectionId: chat.connectionId },
+        }),
+      ).toBe(0);
+      expect(await modeOf(chat.headers, "notes.share")).toBe("always_asks");
+    });
+
+    it("shows a card's „künftig immer erlauben“ as the catalog has the tool now, not as when it was asked", async () => {
+      const chat = await readingChat("lea-grant-reclassified");
+      const { parts } = await askToWrite(chat, [
+        "testnotizen__notes_create_page",
+        pageTitled("Woche 1"),
+      ]);
+      const [card] = parts.filter(
+        (part) => part.type === "tool-integrationCall",
+      );
+      expect(card!.tool!.grantable).toBe(true);
+      // Reclassified as always asked after the card was shown.
+      await admin.integrationTool.update({
+        where: {
+          integrationKey_name: {
+            integrationKey: "testnotizen",
+            name: "notes.create_page",
+          },
+        },
+        data: { class: "write_always_asked" },
+      });
+
+      try {
+        const reopened = (await (
+          await app.request(`${apiOrigin}/api/me/chats/${chat.chatId}`, {
+            headers: chat.headers,
+          })
+        ).json()) as { messages: { parts: Part[] }[] };
+        const shown = reopened.messages
+          .flatMap((message) => message.parts)
+          .find((part) => part.type === "tool-integrationCall");
+        expect(shown!.tool!.grantable).toBe(false);
+      } finally {
+        await seedIntegrationCatalog(admin, fake);
+      }
+    });
+
+    it("ignores another student's Grant on the same tool", async () => {
+      const before = callsTo("notes.create_page");
+      const other = await readingChat("lea-grant-other-student");
+      await setMode(other.headers, "notes.create_page", "always_allowed");
+      const chat = await readingChat("lea-grant-own-student");
+
+      const { parts } = await askToWrite(chat, [
+        "testnotizen__notes_create_page",
+        pageTitled("Woche 1"),
+      ]);
+
+      expect(parts.map((part) => part.type)).toContain("tool-integrationCall");
+      expect(parts.map((part) => part.type)).not.toContain(
+        "tool-integrationWrite",
+      );
+      expect(callsTo("notes.create_page")).toBe(before);
+    });
+
+    it("never runs a step again once it sent a write, even when the provider rate-limits it", async () => {
+      const before = callsTo("notes.create_page");
+      const chat = await readingChat("lea-granted-no-retry");
+      await setMode(chat.headers, "notes.create_page", "always_allowed");
+      steps.push([
+        ...calls("testnotizen__notes_create_page", pageTitled("Woche 1")),
+        {
+          type: "error",
+          error: new APICallError({
+            message: "HTTP 429",
+            url: "https://provider.invalid",
+            requestBodyValues: {},
+            statusCode: 429,
+            responseHeaders: { "retry-after": "0" },
+          }),
+        },
+      ]);
+      prompts.length = 0;
+
+      const chunks = await sseChunks(
+        await app.request(
+          `${apiOrigin}/api/me/chats/${chat.chatId}/messages/stream`,
+          {
+            method: "POST",
+            headers: chat.headers,
+            body: JSON.stringify({ id: randomUUID(), text: "Lege sie an." }),
+          },
+        ),
+      );
+
+      expect(prompts).toHaveLength(1);
+      expect(callsTo("notes.create_page") - before).toBe(1);
+      expect(chunks.map((chunk) => chunk.type)).toContain("error");
     });
   });
 });

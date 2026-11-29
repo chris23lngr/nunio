@@ -1,3 +1,4 @@
+import type { ActionOutcome, Principal } from "@nunio/delegation";
 import { describe, expect, it } from "vitest";
 import type { WritableTool } from "./integration-writes.js";
 import { integrationWriteTools } from "./integration-writes.js";
@@ -21,27 +22,51 @@ const createPage: WritableTool = {
   definitionHash: "pin-1",
 };
 
+const p = { kind: "student", studentId: "student-1" } as Principal;
+/** The gate, answering `outcome` for a write its Grant covers and null for any other; with the keys it was offered. */
+function gate(outcome: ActionOutcome | null) {
+  const offered: string[] = [];
+  return {
+    offered,
+    granted: {
+      p,
+      delegation: {
+        performGranted: async (_: Principal, { key }: { key: string }) => {
+          offered.push(key);
+          return outcome;
+        },
+      },
+      keyFor: (toolCallId: string) => `chat-1:answer-1:${toolCallId}`,
+    },
+  };
+}
+const execution = { toolCallId: "call-1", messages: [] } as never;
+
 describe("the write tools of a Chat's Connections", () => {
-  it("never runs a write, but holds it as an integration.call under the pin the model was shown", async () => {
+  it("holds a write no Grant covers as an integration.call under the pin the model was shown, keyed as offered", async () => {
     const turn = createTurn();
     const proposals = new Map<string, Proposal>();
-    const { tools, toolApproval } = integrationWriteTools(
+    const { offered, granted } = gate(null);
+    const { tools, toolApproval, dispatched } = integrationWriteTools(
       turn,
       proposals,
       [createPage],
       {},
+      granted,
     );
 
-    expect(tools.testnotizen__notes_create_page?.execute).toBeUndefined();
     expect(tools.testnotizen__notes_create_page?.description).toContain(
-      "calls it only once they approve",
+      "calls it once they approve, or at once if they always allow it",
     );
-    const status = toolApproval.testnotizen__notes_create_page!(
+    const status = await toolApproval.testnotizen__notes_create_page!(
       { title: "Woche 3", content: "Eigenwerte" },
       { toolCallId: "call-1" },
     );
 
     expect(status).toEqual({ type: "user-approval" });
+    expect(offered).toEqual(["chat-1:answer-1:call-1"]);
+    // Nothing went out, so a step that failed after it may still run again.
+    expect(dispatched()).toBe(0);
     expect(proposals.get("call-1")).toEqual({
       kind: "integration.call",
       args: {
@@ -65,12 +90,59 @@ describe("the write tools of a Chat's Connections", () => {
     expect([...turn.connections]).toEqual(["connection-1"]);
   });
 
+  it("performs a write its Grant covers at once, and tells the model how it went with the service's answer", async () => {
+    const turn = createTurn();
+    const proposals = new Map<string, Proposal>();
+    const { granted } = gate({
+      status: "done",
+      actionId: "action-1",
+      effect: null,
+      result: "<<<BEGIN untrusted f>>>\nAngelegt.\n<<<END untrusted f>>>",
+    });
+    const { tools, toolApproval, dispatched } = integrationWriteTools(
+      turn,
+      proposals,
+      [createPage],
+      {},
+      granted,
+    );
+
+    const status = await toolApproval.testnotizen__notes_create_page!(
+      { title: "Woche 3" },
+      { toolCallId: "call-1" },
+    );
+
+    expect(status).toBeUndefined();
+    expect(proposals.size).toBe(0);
+    expect(dispatched()).toBe(1);
+    expect(
+      await tools.testnotizen__notes_create_page!.execute!(
+        { title: "Woche 3" },
+        execution,
+      ),
+    ).toEqual({
+      integration: createPage.integration,
+      tool: {
+        name: "notes.create_page",
+        label: "Seite anlegen",
+        headlineArgument: "title",
+      },
+      granted: true,
+      outcome: "done",
+    });
+    const told = turn.modelOutput({ toolCallId: "call-1" }).value;
+    expect(told).toContain('"Seite anlegen" in Testnotizen without asking');
+    expect(told).toContain("Angelegt.");
+    expect([...turn.connections]).toEqual(["connection-1"]);
+  });
+
   it("names a write apart from a read tool whose name sanitises alike", () => {
     const { tools } = integrationWriteTools(
       createTurn(),
       new Map(),
       [createPage],
       { testnotizen__notes_create_page: {} },
+      gate(null).granted,
     );
 
     expect(Object.keys(tools)).toEqual([
