@@ -2,18 +2,26 @@ import { createHash, randomBytes } from "node:crypto";
 import type { McpAccess, McpServer } from "../access.js";
 import type { FakeMcpServer } from "./mcp-server.js";
 
-/** Tokens from the fake, through DCR (a public client) and PKCE as a vendor would issue them, with the client. */
-export async function tokensFrom(server: FakeMcpServer) {
+/**
+ * Tokens from the fake, through DCR and PKCE as a vendor would issue them, with the client: a public one, or a
+ * confidential one registered for `client_secret_basic`.
+ */
+export async function tokensFrom(
+  server: FakeMcpServer,
+  { confidential = false }: { confidential?: boolean } = {},
+) {
   const redirect = "http://localhost/callback";
   const client = (await (
     await fetch(`${server.url}/register`, {
       method: "POST",
       body: JSON.stringify({
         redirect_uris: [redirect],
-        token_endpoint_auth_method: "none",
+        token_endpoint_auth_method: confidential
+          ? "client_secret_basic"
+          : "none",
       }),
     })
-  ).json()) as { client_id: string };
+  ).json()) as { client_id: string; client_secret?: string };
   const verifier = randomBytes(32).toString("base64url");
   const authorize = new URL(`${server.url}/authorize`);
   for (const [name, value] of Object.entries({
@@ -37,10 +45,15 @@ export async function tokensFrom(server: FakeMcpServer) {
         code_verifier: verifier,
         redirect_uri: redirect,
         client_id: client.client_id,
+        ...(client.client_secret && { client_secret: client.client_secret }),
       }),
     })
   ).json()) as { access_token: string; refresh_token: string };
-  return { ...tokens, clientId: client.client_id };
+  return {
+    ...tokens,
+    clientId: client.client_id,
+    clientSecret: client.client_secret,
+  };
 }
 
 /** An access token from the fake, through DCR and PKCE as a vendor would issue one. */

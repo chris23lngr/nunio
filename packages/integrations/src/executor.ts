@@ -220,7 +220,7 @@ export async function callMcpWrite(
       server = await loaded(() => access.refreshed(stale));
       continue;
     }
-    await access.refused(outcome.refused);
+    await access.refused(outcome.refused, server);
     return needsReconnection();
   }
 }

@@ -122,6 +122,8 @@ export interface TokenRequest {
   grantType: string;
   /** The client id it presented. */
   clientId?: string;
+  /** How it authenticated: HTTP Basic, the secret in the body, or as a public client. */
+  authMethod: "client_secret_basic" | "client_secret_post" | "none";
   /** The `resource` it named (RFC 8707), if any. */
   resource?: string;
 }
@@ -352,6 +354,11 @@ export async function startFakeMcpServer(
     tokenRequests.push({
       grantType: params.get("grant_type") ?? "",
       clientId: credentials(req, params).clientId,
+      authMethod: /^Basic /i.test(req.headers.authorization ?? "")
+        ? "client_secret_basic"
+        : params.has("client_secret")
+          ? "client_secret_post"
+          : "none",
       ...(params.has("resource") && { resource: params.get("resource")! }),
     });
     const clientId = authenticate(req, params);

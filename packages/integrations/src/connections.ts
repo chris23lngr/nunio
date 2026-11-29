@@ -3,7 +3,11 @@ import type { PrismaClient } from "@nunio/db";
 import type { Principal, Transaction } from "@nunio/delegation";
 import { accessRefusal, isAgentTool, withOwner } from "@nunio/delegation";
 import type { ConnectionCredentialKeys, SourceKeys } from "@nunio/keys";
-import { setConnected, setNeedsReconnection } from "./access.js";
+import {
+  RECONNECT_TRANSACTION_MS,
+  setConnected,
+  setNeedsReconnection,
+} from "./access.js";
 import type { CatalogIntegration, ToolClass } from "./catalog.js";
 import { isGrantable } from "./catalog.js";
 import type { MailboxCheck, MailboxLogin } from "./email/mailbox.js";
@@ -281,6 +285,8 @@ export function createConnections({
     };
     return {
       connectionId: row.id,
+      /** The sealed credentials, which a refused login names. */
+      credential: row.credential.ciphertext,
       address: row.accountLabel,
       username,
       password,
@@ -297,6 +303,7 @@ export function createConnections({
     p: Principal,
     login: {
       connectionId: string;
+      credential: string;
       username: string;
       password: string;
       imap: MailServer;
@@ -305,7 +312,12 @@ export function createConnections({
     const listing = await listMailboxFolders(login, { fakes, lookup });
     if (!listing.ok && listing.reason === "login_failed")
       await withOwner(db, p, (tx, studentId) =>
-        setNeedsReconnection(tx, studentId, login.connectionId, "login_failed"),
+        setNeedsReconnection(tx, {
+          studentId,
+          connectionId: login.connectionId,
+          cause: "login_failed",
+          credential: login.credential,
+        }),
       );
     return listing;
   }
@@ -458,14 +470,15 @@ export function createConnections({
     },
 
     /**
-     * Reconnects Email with a new password, or new hosts, for the same address and login: tested again as at connect,
-     * then Connected, keeping the Connection with its content key, Grants, folders and every Agent and Chat setting.
-     * On any failure it stores nothing.
+     * Reconnects Email with a new password, or new hosts with the stored password, for the same address and login:
+     * tested again as at connect and counted against the login limit, then Connected, keeping the Connection with its
+     * content key, Grants, folders and every Agent and Chat setting. On any failure it stores nothing.
      */
     async reconnectEmail(
       p: Principal,
+      /** A new password, new servers, or both; what isn't given is the stored one. */
       login: {
-        password: string;
+        password?: string;
         servers?: { imap: MailServer; smtp: MailServer };
       },
     ): Promise<EmailReconnect> {
@@ -476,7 +489,7 @@ export function createConnections({
         {
           address: stored.address,
           username: stored.username,
-          password: login.password,
+          password: login.password ?? stored.password,
           servers: login.servers ?? stored.servers,
         },
         { connecting: false },
@@ -491,18 +504,25 @@ export function createConnections({
           password: mailbox.password,
         }),
       );
-      const reconnected = await withOwner(db, p, (tx) =>
-        // The mailbox it tested: never a Connection made since, after a Disconnect.
-        setConnected(tx, {
-          connectionId: stored.connectionId,
-          integrationKey: EMAIL,
-          sealed,
-          data: {
-            servers: { imap: { ...mailbox.imap }, smtp: { ...mailbox.smtp } },
-          },
-        }),
+      const reconnected = await withOwner(
+        db,
+        p,
+        (tx) =>
+          // The mailbox it tested: never a Connection made since, after a Disconnect.
+          setConnected(tx, {
+            connectionId: stored.connectionId,
+            integrationKey: EMAIL,
+            sealed,
+            data: {
+              servers: { imap: { ...mailbox.imap }, smtp: { ...mailbox.smtp } },
+            },
+          }),
+        { timeoutMs: RECONNECT_TRANSACTION_MS },
       );
-      return reconnected ? { ok: true } : { ok: false, reason: "gone" };
+      // Email names no account id, so only a Disconnect meanwhile stops it.
+      return reconnected === "connected"
+        ? { ok: true }
+        : { ok: false, reason: "gone" };
     },
 
     /** Tests reading (IMAP) and sending (SMTP) without sending, and lists the folders; stores nothing. */

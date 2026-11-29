@@ -362,7 +362,7 @@ export function openMcpReads(
               attempt--;
               continue;
             }
-            await access.refused(error.reason);
+            if (current) await access.refused(error.reason, current);
             return needsReconnection();
           }
           const failure = failureOf(error);
@@ -405,6 +405,8 @@ export function createIntegrationReads({
   credentials: ConnectionCredentialKeys;
   fakes: boolean;
 }) {
+  /** The sealed credentials each mailbox was read from, so a refused login names the credentials it refused. */
+  const sealedOf = new WeakMap<ReadableMailbox, string>();
   /** The Connection's mailbox, if it is the student's, Connected, and through the offered Email Integration. */
   async function mailboxOf(
     p: Principal,
@@ -431,7 +433,9 @@ export function createIntegrationReads({
       }),
     ) as { username: string; password: string };
     const { imap } = row.servers as unknown as { imap: MailServer };
-    return { username, password, imap, folders: row.folders };
+    const mailbox = { username, password, imap, folders: row.folders };
+    sealedOf.set(mailbox, credential.ciphertext);
+    return mailbox;
   }
   /** The kind of the Connection's Integration; null when it isn't the student's. */
   async function kindOf(p: Principal, connectionId: string) {
@@ -465,15 +469,18 @@ export function createIntegrationReads({
                 ? openEmailReads(() => mailboxOf(p, connectionId), {
                     fakes,
                     timeoutMs: READ_TIMEOUT_MS,
-                    refused: () =>
-                      withOwner(db, p, (tx, studentId) =>
-                        setNeedsReconnection(
-                          tx,
-                          studentId,
-                          connectionId,
-                          "login_failed",
-                        ),
-                      ),
+                    refused: async (used) => {
+                      const credential = sealedOf.get(used);
+                      if (credential)
+                        await withOwner(db, p, (tx, studentId) =>
+                          setNeedsReconnection(tx, {
+                            studentId,
+                            connectionId,
+                            cause: "login_failed",
+                            credential,
+                          }),
+                        );
+                    },
                   })
                 : openMcpReads(
                     connectionAccess(

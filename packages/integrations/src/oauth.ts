@@ -21,7 +21,7 @@ import type { Principal } from "@nunio/delegation";
 import { accessRefusal, withOwner } from "@nunio/delegation";
 import type { ConnectionCredentialKeys, SourceKeys } from "@nunio/keys";
 import type { OAuthCredential } from "./access.js";
-import { setConnected } from "./access.js";
+import { RECONNECT_TRANSACTION_MS, setConnected } from "./access.js";
 import { isPublic } from "./email/servers.js";
 import { publicFetch } from "./public-fetch.js";
 
@@ -621,6 +621,15 @@ export function createOAuthConnect({
             server: pending.server,
             client: pending.client,
             resource: pending.resource,
+            // So a refresh authenticates as this code exchange did.
+            ...(Array.isArray(
+              observed.metadata?.token_endpoint_auth_methods_supported,
+            ) && {
+              tokenEndpointAuthMethods: (
+                observed.metadata
+                  .token_endpoint_auth_methods_supported as unknown[]
+              ).filter((m): m is string => typeof m === "string"),
+            }),
           } satisfies OAuthCredential),
         );
 
@@ -630,19 +639,23 @@ export function createOAuthConnect({
         if (connection.accountId !== null && connection.accountId !== accountId)
           return failed("account_mismatch");
         const sealed = sealedFor(connection.id);
-        const reconnected = await withOwner(db, p, (tx) =>
-          setConnected(tx, {
-            connectionId: connection.id,
-            integrationKey,
-            sealed,
-            // A Connection made before nunio recorded account ids takes the id it now signed in to.
-            data: {
-              accountLabel,
-              accountId: connection.accountId ?? accountId,
-            },
-          }),
+        const reconnected = await withOwner(
+          db,
+          p,
+          (tx) =>
+            setConnected(tx, {
+              connectionId: connection.id,
+              integrationKey,
+              sealed,
+              // A Connection made before nunio recorded account ids takes the id it now signed in to; checked again
+              // there, against a Reconnect that finished meanwhile.
+              data: { accountLabel, accountId },
+            }),
+          { timeoutMs: RECONNECT_TRANSACTION_MS },
         );
-        return reconnected ? { ok: true, reconnect } : failed("gone");
+        return reconnected === "connected"
+          ? { ok: true, reconnect }
+          : failed(reconnected);
       }
 
       const connectionId = randomUUID();

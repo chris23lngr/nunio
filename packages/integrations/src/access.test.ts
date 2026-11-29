@@ -3,11 +3,16 @@ import type { PrismaClient } from "@nunio/db";
 import { createPool, createPrismaClient } from "@nunio/db";
 import type { TestDatabase } from "@nunio/db/testing";
 import { startTestDatabase } from "@nunio/db/testing";
-import { principal } from "@nunio/delegation";
+import { principal, withOwner } from "@nunio/delegation";
 import { createConnectionCredentialKeys, createSourceKeys } from "@nunio/keys";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { OAuthCredential } from "./access.js";
-import { connectionAccess, NeedsReconnection } from "./access.js";
+import {
+  connectionAccess,
+  NeedsReconnection,
+  setConnected,
+  Unavailable,
+} from "./access.js";
 import { tokensFrom } from "./testing/access-token.js";
 import type { FakeMcpServer } from "./testing.js";
 import { seedIntegrationCatalog, startFakeMcpServer } from "./testing.js";
@@ -40,8 +45,17 @@ afterAll(async () => {
   await fake?.stop();
 });
 
-/** A student's Testnotizen Connection holding fresh tokens from the fake, its access token stored as `expiresAt`. */
-async function connection(expiresAt: string | null) {
+/**
+ * A student's Testnotizen Connection holding fresh tokens from the fake, its access token stored as `expiresAt`: a
+ * public client, or a confidential one with the methods the token endpoint advertised at connect.
+ */
+async function connection(
+  expiresAt: string | null,
+  {
+    confidential = false,
+    authMethods,
+  }: { confidential?: boolean; authMethods?: string[] } = {},
+) {
   const studentId = randomUUID(),
     connectionId = randomUUID();
   await admin.user.create({
@@ -52,7 +66,7 @@ async function connection(expiresAt: string | null) {
       emailVerified: true,
     },
   });
-  const tokens = await tokensFrom(fake);
+  const tokens = await tokensFrom(fake, { confidential });
   const credential: OAuthCredential = {
     accessToken: tokens.access_token,
     refreshToken: tokens.refresh_token,
@@ -63,7 +77,14 @@ async function connection(expiresAt: string | null) {
       authorizationServerUrl: fake.url,
       tokenEndpoint: `${fake.url}/token`,
     },
-    client: { client_id: tokens.clientId },
+    client: {
+      client_id: tokens.clientId,
+      ...(tokens.clientSecret && {
+        client_secret: tokens.clientSecret,
+        token_endpoint_auth_method: "client_secret_basic",
+      }),
+    },
+    ...(authMethods && { tokenEndpointAuthMethods: authMethods }),
     resource: fake.mcpUrl,
   };
   const sealed = credentials.seal(connectionId, JSON.stringify(credential));
@@ -86,6 +107,7 @@ async function connection(expiresAt: string | null) {
     connectionId,
     studentId,
     credential,
+    p,
     /** A fresh access, as a Chat turn in the API or a Run step in the worker opens one. */
     access: () =>
       connectionAccess(
@@ -149,6 +171,7 @@ describe("a Connection's access to its MCP server", () => {
     expect(fake.tokenRequests.at(-1)).toEqual({
       grantType: "refresh_token",
       clientId: c.credential.client.client_id,
+      authMethod: "none",
       resource: fake.mcpUrl,
     });
   });
@@ -189,8 +212,9 @@ describe("a Connection's access to its MCP server", () => {
   it("sets Needs reconnection with the cause the service gave, keeping the first cause, and raises one Intervention", async () => {
     const c = await connection(later());
 
-    await c.access().refused("insufficient_scope");
-    await c.access().refused("unauthorized");
+    const server = await c.access().server();
+    await c.access().refused("insufficient_scope", server);
+    await c.access().refused("unauthorized", server);
 
     expect((await c.stored()).row).toMatchObject({
       state: "needs_reconnection",
@@ -209,4 +233,174 @@ describe("a Connection's access to its MCP server", () => {
       },
     ]);
   });
+});
+
+/** Reconnects the Connection as Reconnect does: new credentials, and the account id the sign-in named. */
+function reconnect(
+  c: Awaited<ReturnType<typeof connection>>,
+  accountId: string | null = null,
+) {
+  const sealed = credentials.seal(
+    c.connectionId,
+    JSON.stringify({ ...c.credential, accessToken: `new-${randomUUID()}` }),
+  );
+  return withOwner(runtime, c.p, (tx) =>
+    setConnected(tx, {
+      connectionId: c.connectionId,
+      integrationKey: "testnotizen",
+      sealed,
+      data: { accountId },
+    }),
+  );
+}
+
+/** Holds the Connection's credential row lock, as a refresh under way does, until `release` is called. */
+async function holdLock(connectionId: string) {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let locked!: () => void;
+  const isLocked = new Promise<void>((resolve) => {
+    locked = resolve;
+  });
+  const held = admin.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "connection_credential" WHERE "connectionId" = ${connectionId} FOR UPDATE`;
+      locked();
+      await released;
+      return tx;
+    },
+    { timeout: 60_000 },
+  );
+  await isLocked;
+  return { held, release };
+}
+
+describe("refreshing under a slow vendor", () => {
+  it("fails just the call, without calling the vendor, when the lock can't be had in time, so no rotated token is lost", async () => {
+    const c = await connection(later());
+    const stale = await c.access().server();
+    const { held, release } = await holdLock(c.connectionId);
+    // A refresh ahead of it that takes longer than a call may wait.
+    const slow = setTimeout(release, 15_000);
+    const before = refreshes();
+
+    const error = await c
+      .access()
+      .refreshed(stale)
+      .catch((e: unknown) => e);
+    clearTimeout(slow);
+    release();
+    await held;
+
+    expect(error).toBeInstanceOf(Unavailable);
+    expect(error).not.toBeInstanceOf(NeedsReconnection);
+
+    expect(refreshes()).toBe(before);
+    expect((await c.stored()).row.state).toBe("connected");
+  }, 60_000);
+});
+
+describe("Reconnect beside a refresh", () => {
+  it("takes the credential lock before the Connection's, so a refresh setting Needs reconnection meanwhile can't deadlock it", async () => {
+    const c = await connection(later());
+    await admin.connection.update({
+      where: { id: c.connectionId },
+      data: { state: "needs_reconnection", stateCause: "invalid_grant" },
+    });
+    // A refresh holds the credential lock, as when its refresh token was just refused.
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let locked!: () => void;
+    const isLocked = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    const refresh = admin.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT 1 FROM "connection_credential" WHERE "connectionId" = ${c.connectionId} FOR UPDATE`;
+        locked();
+        await released;
+        // Then it updates the Connection, as setting Needs reconnection does.
+        await tx.connection.updateMany({
+          where: { id: c.connectionId },
+          data: { stateSince: new Date() },
+        });
+      },
+      { timeout: 60_000 },
+    );
+    await isLocked;
+
+    const reconnecting = reconnect(c);
+    // Let the Reconnect reach the lock it waits for.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    release();
+
+    await refresh;
+    expect(await reconnecting).toBe("connected");
+    expect((await c.stored()).row.state).toBe("connected");
+  }, 60_000);
+
+  it("refuses a second Reconnect to another account once the first recorded its id", async () => {
+    const c = await connection(later());
+
+    expect(await reconnect(c, "workspace-a")).toBe("connected");
+    expect(await reconnect(c, "workspace-b")).toBe("account_mismatch");
+    expect(await reconnect(c, "workspace-a")).toBe("connected");
+
+    expect((await c.stored()).row.accountId).toBe("workspace-a");
+  });
+});
+
+describe("a refusal from credentials a Reconnect has replaced", () => {
+  it("leaves the reconnected Connection Connected", async () => {
+    const c = await connection(later());
+    const stale = await c.access().server();
+    expect(await reconnect(c)).toBe("connected");
+
+    await c.access().refused("insufficient_scope", stale);
+
+    expect((await c.stored()).row).toMatchObject({
+      state: "connected",
+      stateCause: null,
+    });
+    // The current credentials' refusal still counts.
+    const current = await c.access().server();
+    await c.access().refused("insufficient_scope", current);
+    expect((await c.stored()).row.state).toBe("needs_reconnection");
+  });
+});
+
+describe("authenticating a refresh as the code exchange did", () => {
+  it.each([
+    {
+      advertised: ["client_secret_post"],
+      sent: "client_secret_post",
+    },
+    {
+      advertised: ["client_secret_basic", "client_secret_post"],
+      sent: "client_secret_basic",
+    },
+    // Without the endpoint's methods, the SDK sends a secret in the body.
+    { advertised: [], sent: "client_secret_post" },
+  ])(
+    "sends the secret by $sent when the token endpoint advertised $advertised",
+    async ({ advertised, sent }) => {
+      const c = await connection(past(), {
+        confidential: true,
+        authMethods: advertised,
+      });
+
+      await c.access().server();
+
+      expect(fake.tokenRequests.at(-1)).toMatchObject({
+        grantType: "refresh_token",
+        clientId: c.credential.client.client_id,
+        authMethod: sent,
+      });
+      expect((await c.stored()).row.state).toBe("connected");
+    },
+  );
 });

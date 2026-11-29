@@ -51,8 +51,14 @@ export interface McpAccess {
    * Throws `NeedsReconnection` when only the student can fix it.
    */
   refreshed(stale: McpServer): Promise<McpServer>;
-  /** The service refused the Connection in a way only signing in again fixes. */
-  refused(cause: "unauthorized" | "insufficient_scope"): Promise<void>;
+  /**
+   * The service refused `used` in a way only signing in again fixes. Nothing changes once those credentials were
+   * replaced, as by a Reconnect meanwhile.
+   */
+  refused(
+    cause: "unauthorized" | "insufficient_scope",
+    used: McpServer,
+  ): Promise<void>;
 }
 
 /** An OAuth Connection's credentials as `connection_credential` holds them, sealed. */
@@ -71,28 +77,75 @@ export interface OAuthCredential {
   };
   /** The protected resource (RFC 8707) pinned at connect; absent on Connections made before #304. */
   resource?: string;
+  /**
+   * The token endpoint's `token_endpoint_auth_methods_supported` at connect, so a refresh authenticates as the code
+   * exchange did; absent on Connections made before it was kept.
+   */
+  tokenEndpointAuthMethods?: string[];
 }
 
 /** How long a refresh may wait on the vendor; its transaction holds the row lock that long at most. */
 const REFRESH_TIMEOUT_MS = 10_000;
 
-/** A refresh's transaction: one waiting on the lock and then refreshing itself must fit. */
-const REFRESH_TRANSACTION_MS = 3 * REFRESH_TIMEOUT_MS;
+/**
+ * How long a call waits for the credential lock before it fails alone. Bounded, so a refresh that gets the lock always
+ * has its full time with the vendor: one cut off after the vendor rotated the tokens would lose them.
+ */
+const LOCK_TIMEOUT_MS = 10_000;
+
+/** A refresh's transaction: the wait for the lock, then the vendor, with room to store what it answered. */
+const REFRESH_TRANSACTION_MS = LOCK_TIMEOUT_MS + REFRESH_TIMEOUT_MS + 10_000;
+
+/** A Reconnect's transaction: it may wait for the lock while a refresh is with the vendor. */
+export const RECONNECT_TRANSACTION_MS = REFRESH_TIMEOUT_MS + 10_000;
+
+/** Whether Postgres gave up waiting for a lock (`lock_not_available`), through the driver's chain of causes. */
+function lockTimedOut(error: unknown): boolean {
+  for (let e = error; e && typeof e === "object"; e = (e as Error).cause) {
+    const { code, originalCode, meta, message } = e as {
+      code?: unknown;
+      originalCode?: unknown;
+      meta?: { code?: unknown };
+      message?: unknown;
+    };
+    if (
+      code === "55P03" ||
+      originalCode === "55P03" ||
+      meta?.code === "55P03" ||
+      (typeof message === "string" && message.includes("lock timeout"))
+    )
+      return true;
+  }
+  return false;
+}
 
 /**
  * Sets a Connected Connection to Needs reconnection with its cause and since when, and raises its one Inbox
- * Intervention "‹Integration› neu verbinden"; one already there keeps its first cause. Grants, folders, Agent tool
- * settings and Chat selections stay.
+ * Intervention "‹Integration› neu verbinden"; one already there keeps its first cause. Only while `credential` (the
+ * sealed credentials the refused call used) is still the Connection's: a Reconnect meanwhile isn't undone. Grants,
+ * folders, Agent tool settings and Chat selections stay.
  */
 export async function setNeedsReconnection(
   tx: Transaction,
-  studentId: string,
-  connectionId: string,
-  cause: ReconnectionCause,
+  {
+    studentId,
+    connectionId,
+    cause,
+    credential,
+  }: {
+    studentId: string;
+    connectionId: string;
+    cause: ReconnectionCause;
+    credential: string;
+  },
 ): Promise<void> {
   const at = new Date();
   const { count } = await tx.connection.updateMany({
-    where: { id: connectionId, state: "connected" },
+    where: {
+      id: connectionId,
+      state: "connected",
+      credential: { is: { ciphertext: credential } },
+    },
     data: { state: "needs_reconnection", stateCause: cause, stateSince: at },
   });
   if (count === 1)
@@ -101,7 +154,9 @@ export async function setNeedsReconnection(
 
 /**
  * Reconnect: back to Connected with new credentials, keeping the Connection with its content key, Grants, folders and
- * every Agent and Chat setting. False when the Connection is gone, as after a Disconnect meanwhile.
+ * every Agent and Chat setting. It takes the credential lock first, as a refresh does, so the two never wait on each
+ * other's locks. An OAuth sign-in names its account id (null when the vendor names none): only a Connection with no
+ * id yet, or that one, takes it, so a concurrent Reconnect can't switch accounts. `gone` once Disconnected meanwhile.
  */
 export async function setConnected(
   tx: Transaction,
@@ -124,48 +179,91 @@ export async function setConnected(
       };
     };
   },
-): Promise<boolean> {
+): Promise<"connected" | "gone" | "account_mismatch"> {
+  await tx.$queryRaw`SELECT 1 FROM "connection_credential" WHERE "connectionId" = ${connectionId} FOR UPDATE`;
+  const { accountId, ...rest } = data;
   const { count } = await tx.connection.updateMany({
-    where: { id: connectionId, integrationKey },
+    where: {
+      id: connectionId,
+      integrationKey,
+      ...(accountId !== undefined && {
+        OR: [
+          { accountId: null },
+          ...(accountId === null ? [] : [{ accountId }]),
+        ],
+      }),
+    },
     data: {
-      ...data,
+      ...rest,
+      ...(accountId && { accountId }),
       state: "connected",
       stateCause: null,
       stateSince: new Date(),
     },
   });
-  if (count !== 1) return false;
+  if (count !== 1)
+    return (await tx.connection.findFirst({
+      where: { id: connectionId, integrationKey },
+      select: { id: true },
+    }))
+      ? "account_mismatch"
+      : "gone";
   await tx.connectionCredential.update({
     where: { connectionId },
     data: { keyVersion: sealed.version, ciphertext: sealed.ciphertext },
   });
-  return true;
+  return "connected";
 }
+
+/** The sealed credentials each server handed out came from, so a refusal names the credentials it refused. */
+const sealedOf = new WeakMap<McpServer, string>();
+
+const handedOut = (server: McpServer, ciphertext: string) => {
+  sealedOf.set(server, ciphertext);
+  return server;
+};
 
 /** Whether a stored expiry has passed. */
 const expired = (credential: OAuthCredential) =>
   credential.expiresAt !== null &&
   Date.parse(credential.expiresAt) <= Date.now();
 
-/** The token request's client authentication: the registered secret, or the public client's id. */
+/**
+ * The token request's client authentication, chosen as `@ai-sdk/mcp` chose it for the code exchange (its
+ * `selectClientAuthMethod`): from the methods the token endpoint advertised, Basic before the secret in the body,
+ * and the secret in the body when it advertised none.
+ */
 function authenticate(
   client: OAuthCredential["client"],
+  supported: string[],
   headers: Headers,
   params: URLSearchParams,
 ) {
-  if (!client.client_secret) {
-    params.set("client_id", client.client_id);
+  const secret = client.client_secret;
+  const method =
+    supported.length === 0
+      ? secret !== undefined
+        ? "client_secret_post"
+        : "none"
+      : secret !== undefined && supported.includes("client_secret_basic")
+        ? "client_secret_basic"
+        : secret !== undefined && supported.includes("client_secret_post")
+          ? "client_secret_post"
+          : supported.includes("none")
+            ? "none"
+            : secret !== undefined
+              ? "client_secret_post"
+              : "none";
+  if (method === "client_secret_basic") {
+    // Like the SDK, unencoded.
+    headers.set(
+      "authorization",
+      `Basic ${btoa(`${client.client_id}:${secret}`)}`,
+    );
     return;
   }
-  if (client.token_endpoint_auth_method === "client_secret_post") {
-    params.set("client_id", client.client_id);
-    params.set("client_secret", client.client_secret);
-    return;
-  }
-  headers.set(
-    "authorization",
-    `Basic ${btoa(`${encodeURIComponent(client.client_id)}:${encodeURIComponent(client.client_secret)}`)}`,
-  );
+  params.set("client_id", client.client_id);
+  if (method === "client_secret_post") params.set("client_secret", secret!);
 }
 
 /** The refresh grant at the token endpoint pinned at connect; `invalid_grant` when the vendor refused the token. */
@@ -197,7 +295,12 @@ async function refreshGrant(
       grant_type: "refresh_token",
       refresh_token: credential.refreshToken,
     });
-    authenticate(credential.client, headers, params);
+    authenticate(
+      credential.client,
+      credential.tokenEndpointAuthMethods ?? [],
+      headers,
+      params,
+    );
     if (credential.resource) params.set("resource", credential.resource);
     const response = await send(credential.server.tokenEndpoint, {
       method: "POST",
@@ -293,6 +396,9 @@ export function connectionAccess(
       p,
       async (tx, studentId) => {
         // The lock first: a refresh or Reconnect it waited for has committed by the time the Connection is read.
+        await tx.$executeRawUnsafe(
+          `SET LOCAL lock_timeout = '${LOCK_TIMEOUT_MS}ms'`,
+        );
         const [row] = await tx.$queryRaw<
           { keyVersion: string; ciphertext: string }[]
         >`SELECT "keyVersion", "ciphertext" FROM "connection_credential"
@@ -300,7 +406,10 @@ export function connectionAccess(
         if (!row) throw new Unavailable();
         const server = await load(tx);
         const credential = open(row);
-        const current = { ...server, accessToken: credential.accessToken };
+        const current = handedOut(
+          { ...server, accessToken: credential.accessToken },
+          row.ciphertext,
+        );
         if (
           stale === null ? !expired(credential) : stale !== current.accessToken
         )
@@ -308,12 +417,12 @@ export function connectionAccess(
         if (!credential.refreshToken) {
           // Proactively, the stored token is tried as it is; after a 401 nothing else would help.
           if (stale === null) return { ok: true, server: current } as const;
-          await setNeedsReconnection(
-            tx,
+          await setNeedsReconnection(tx, {
             studentId,
             connectionId,
-            "unauthorized",
-          );
+            cause: "unauthorized",
+            credential: row.ciphertext,
+          });
           return { ok: false } as const;
         }
         const granted = await refreshGrant(
@@ -321,12 +430,12 @@ export function connectionAccess(
           fakes,
         );
         if (!granted.ok) {
-          await setNeedsReconnection(
-            tx,
+          await setNeedsReconnection(tx, {
             studentId,
             connectionId,
-            "invalid_grant",
-          );
+            cause: "invalid_grant",
+            credential: row.ciphertext,
+          });
           return { ok: false } as const;
         }
         const { tokens } = granted;
@@ -349,11 +458,18 @@ export function connectionAccess(
           throw new Error("The Connection's tokens changed during a refresh");
         return {
           ok: true,
-          server: { ...server, accessToken: tokens.access_token },
+          server: handedOut(
+            { ...server, accessToken: tokens.access_token },
+            sealed.ciphertext,
+          ),
         } as const;
       },
       { timeoutMs: REFRESH_TRANSACTION_MS },
-    );
+    ).catch((error: unknown) => {
+      // Another refresh held the lock too long: this call fails alone, and nothing about the Connection changes.
+      if (lockTimedOut(error)) throw new Unavailable();
+      throw error;
+    });
     if (!outcome.ok) throw new NeedsReconnection();
     return outcome.server;
   }
@@ -366,16 +482,26 @@ export function connectionAccess(
           where: { connectionId },
         });
         if (!row) throw new Unavailable();
-        return { server, credential: open(row) };
+        return { server, credential: open(row), ciphertext: row.ciphertext };
       });
       // nunio refreshes an expired token itself: the SDK would only after a 401 (#257).
       if (expired(loaded.credential)) return refresh(null);
-      return { ...loaded.server, accessToken: loaded.credential.accessToken };
+      return handedOut(
+        { ...loaded.server, accessToken: loaded.credential.accessToken },
+        loaded.ciphertext,
+      );
     },
     refreshed: (stale) => refresh(stale.accessToken),
-    async refused(cause) {
+    async refused(cause, used) {
+      const credential = sealedOf.get(used);
+      if (!credential) return;
       await withOwner(db, p, (tx, studentId) =>
-        setNeedsReconnection(tx, studentId, connectionId, cause),
+        setNeedsReconnection(tx, {
+          studentId,
+          connectionId,
+          cause,
+          credential,
+        }),
       );
     },
   };

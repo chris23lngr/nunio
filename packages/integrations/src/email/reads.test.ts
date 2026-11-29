@@ -83,7 +83,8 @@ describe("a mailbox that refuses the stored login", () => {
         fakes: true,
         lookup,
         timeoutMs: READ_TIMEOUT_MS,
-        refused: async () => {
+        refused: async (used) => {
+          expect(used.password).toBe("geändert");
           told += 1;
         },
       },
