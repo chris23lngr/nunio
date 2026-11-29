@@ -1,8 +1,10 @@
 "use client";
 
 import { Button } from "@nunio/ui/components/button/button";
+import { Checkbox } from "@nunio/ui/components/checkbox/checkbox";
 import { LoaderCircle } from "lucide-react";
 import Image from "next/image";
+import { useId, useState } from "react";
 import type { IntegrationProposal } from "../api/chat-queries";
 import type { Decision } from "../proposal-queue";
 import { ComposerCard } from "./proposal-card";
@@ -18,7 +20,7 @@ const scalar = (value: unknown) =>
  * Arguments as label and value, in full: never cut, and never made a link or Markdown (#262), since a value is what
  * the model wrote and may come from content nunio read. Objects and lists are indented beneath their label.
  */
-function Arguments({ entries }: { entries: [string, unknown][] }) {
+export function Arguments({ entries }: { entries: [string, unknown][] }) {
   return (
     <dl className="flex flex-col gap-2">
       {entries.map(([label, value]) => (
@@ -45,9 +47,22 @@ function Arguments({ entries }: { entries: [string, unknown][] }) {
   );
 }
 
+/** Arguments in the order shown: the headline argument first. */
+export const headlineFirst = (
+  args: Record<string, unknown>,
+  headline: string | null,
+) => {
+  const entries = Object.entries(args);
+  return [
+    ...entries.filter(([label]) => label === headline),
+    ...entries.filter(([label]) => label !== headline),
+  ];
+};
+
 /**
- * A write through a Connection, asked at the composer (artboard 5A): the Integration, nunio's label and every argument
- * of the exact Action (ADR-0010), the headline argument first, one of a batch.
+ * A write through a Connection, asked at the composer (artboard 5A with 5B's checkbox): the Integration, nunio's label
+ * and every argument of the exact Action (ADR-0010), the headline argument first, one of a batch. A grantable write
+ * offers "künftig immer erlauben", which approves it and sets the tool to Immer erlaubt (#260).
  */
 export function IntegrationApprovalCard({
   proposal,
@@ -65,8 +80,8 @@ export function IntegrationApprovalCard({
   onDecide: (decision: Decision) => void;
 }) {
   const { integration, tool } = proposal;
-  const entries = Object.entries(proposal.action?.arguments ?? {});
-  const headline = tool.headlineArgument;
+  const [always, setAlways] = useState(false);
+  const alwaysId = useId();
   return (
     <ComposerCard
       icon={
@@ -93,7 +108,11 @@ export function IntegrationApprovalCard({
           >
             Ablehnen
           </Button>
-          <Button size="sm" disabled={busy} onClick={() => onDecide("approve")}>
+          <Button
+            size="sm"
+            disabled={busy}
+            onClick={() => onDecide(always ? "grant" : "approve")}
+          >
             {busy && <LoaderCircle className="motion-safe:animate-spin" />}
             {busy ? "Wird gespeichert …" : "Annehmen"}
           </Button>
@@ -101,11 +120,32 @@ export function IntegrationApprovalCard({
       }
     >
       <Arguments
-        entries={[
-          ...entries.filter(([label]) => label === headline),
-          ...entries.filter(([label]) => label !== headline),
-        ]}
+        entries={headlineFirst(
+          proposal.action?.arguments ?? {},
+          tool.headlineArgument,
+        )}
       />
+      {tool.grantable && (
+        <label
+          htmlFor={alwaysId}
+          className="flex cursor-pointer items-start gap-2.5 pt-1"
+        >
+          <Checkbox
+            id={alwaysId}
+            checked={always}
+            disabled={busy}
+            onCheckedChange={(next) => setAlways(next === true)}
+          />
+          <span className="flex flex-col text-sm leading-5">
+            <span className="font-medium text-base-800">
+              „{tool.label}“ künftig immer erlauben
+            </span>
+            <span className="text-xs text-base-500">
+              gilt für alle Chats und Agents
+            </span>
+          </span>
+        </label>
+      )}
     </ComposerCard>
   );
 }

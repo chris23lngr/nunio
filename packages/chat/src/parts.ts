@@ -5,6 +5,8 @@ import type { AgendaOutput } from "./agenda.js";
 import type { CourseFactsOutput } from "./course-facts.js";
 import type { IntegrationReadOutput } from "./integration-reads.js";
 import { isIntegrationRead } from "./integration-reads.js";
+import type { IntegrationWriteOutput } from "./integration-writes.js";
+import { isIntegrationWrite } from "./integration-writes.js";
 import type { ArtifactOutput } from "./practice.js";
 import type { SearchOutput } from "./search.js";
 
@@ -42,6 +44,14 @@ export type ChatPart =
       toolCallId: string;
       input: Record<string, never>;
       output: IntegrationReadOutput;
+    }
+  | {
+      /** A write through a Connection taken in the turn on its Grant, without asking; shown with its arguments. */
+      type: "tool-integrationWrite";
+      toolCallId: string;
+      /** The tool's arguments, as the model gave them and the gate performed them. */
+      input: Record<string, unknown>;
+      output: IntegrationWriteOutput;
     }
   | ProposalPart<"tool-proposeStudyBlock", { work: string } & Times>
   | ProposalPart<"tool-proposeStudyBlockMove", { block: string } & Times>
@@ -84,8 +94,16 @@ export type IntegrationCallPart = {
   approvalId: string;
   key: string;
   integration: { key: string; name: string; logo: string };
-  /** The server's own tool name, nunio's label, and the argument the card shows first. */
-  tool: { name: string; label: string; headlineArgument: string | null };
+  /**
+   * The server's own tool name, nunio's label, the argument the card shows first, and whether the card offers
+   * "künftig immer erlauben" (absent on cards asked before it could).
+   */
+  tool: {
+    name: string;
+    label: string;
+    headlineArgument: string | null;
+    grantable?: boolean;
+  };
 };
 
 const proposalTypes = new Set([
@@ -144,20 +162,28 @@ export async function partsFrom(
       p.state === "output-available"
     )
       return [
-        // An Integration read is kept under one type, whatever the model called it, and without its arguments.
-        isIntegrationRead(p.output)
+        // An Integration write taken on its Grant is kept under one type too, with its arguments.
+        isIntegrationWrite(p.output)
           ? {
-              type: "tool-integration",
+              type: "tool-integrationWrite",
               toolCallId: p.toolCallId as string,
-              input: {},
+              input: p.input as Record<string, unknown>,
               output: p.output,
             }
-          : ({
-              type: p.type,
-              toolCallId: p.toolCallId,
-              input: p.input,
-              output: p.output,
-            } as ChatPart),
+          : // An Integration read is kept under one type, whatever the model called it, and without its arguments.
+            isIntegrationRead(p.output)
+            ? {
+                type: "tool-integration",
+                toolCallId: p.toolCallId as string,
+                input: {},
+                output: p.output,
+              }
+            : ({
+                type: p.type,
+                toolCallId: p.toolCallId,
+                input: p.input,
+                output: p.output,
+              } as ChatPart),
       ];
     // A proposal waits for the student; it shows as the Action it is asked as, an Integration write under its own type.
     if (p.state === "approval-requested") {

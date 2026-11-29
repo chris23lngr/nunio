@@ -10,11 +10,13 @@ const maxWaitMs = 10_000;
 
 /**
  * Runs a metered step again when the provider rate-limited it: a rejection that certainly cost nothing and may pass
- * later. Each attempt is metered on its own, and a longer wait than the provider asks for is never shortened.
+ * later, unless `retryable` says the failed attempt did something that must not happen twice. Each attempt is metered
+ * on its own, and a longer wait than the provider asks for is never shortened.
  */
 export async function retryRateLimited<T>(
   attempt: () => Promise<T>,
   signal?: AbortSignal,
+  retryable: () => boolean = () => true,
 ): Promise<T> {
   let waitedMs = 0;
   for (let n = 0; ; n++) {
@@ -24,6 +26,7 @@ export async function retryRateLimited<T>(
       const cause = error instanceof DefiniteFailure ? error.cause : error;
       if (
         n >= retryDelaysMs.length ||
+        !retryable() ||
         !isDefiniteFailure(cause) ||
         !isTransientFailure(cause)
       )

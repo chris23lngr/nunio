@@ -25,6 +25,7 @@ export {
 } from "./capabilities.js";
 export {
   type BrokenPreference,
+  maxGrantedWrites,
   maxOpenApprovals,
   type PlanRefusal,
   type PlanVerdict,
@@ -46,6 +47,7 @@ export {
   type Executors,
   type HistoryQuery,
   KeyConflictError,
+  NotGrantableError,
   openApprovalAt,
   type PlanRules,
   type Resolve,
