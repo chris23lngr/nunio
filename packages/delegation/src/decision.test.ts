@@ -756,4 +756,71 @@ describe("decideAction for an Integration Action", () => {
   ])("%s", (_, changes, expected) => {
     expect(decideAction({ ...call, ...changes })).toEqual(expected);
   });
+
+  describe("under the Connection's Grant (Immer erlaubt)", () => {
+    const granted = { connectionGrant: { id: "grant-1" }, grantedWrites: 0 };
+    const onGrant = { outcome: "dispatch", authority: { grantId: "grant-1" } };
+
+    it.each<[string, Partial<Snapshot>, object]>([
+      ["acts at once on a write", granted, onGrant],
+      [
+        "acts on the third granted write of the turn",
+        { ...granted, grantedWrites: 2 },
+        onGrant,
+      ],
+      [
+        "asks once the turn made its 3 granted writes",
+        { ...granted, grantedWrites: 3 },
+        ask,
+      ],
+      [
+        "asks for a write that is always asked, whatever its Grant",
+        { ...granted, ...withTool({ class: "write_always_asked" }) },
+        ask,
+      ],
+      [
+        "asks for a Chat-only write, which is never grantable",
+        { ...granted, ...withTool({ chatOnly: true }) },
+        ask,
+      ],
+      [
+        "asks without a Grant",
+        { connectionGrant: null, grantedWrites: 0 },
+        ask,
+      ],
+      [
+        "keeps waiting for an Approval asked before the Grant",
+        { ...granted, approval: requested },
+        ask,
+      ],
+      [
+        "acts on the Approval of an asked write, not the Grant",
+        { ...granted, approval: approved },
+        { outcome: "dispatch", authority: { approvalId: "approval-1" } },
+      ],
+      [
+        "refuses a Connection that Needs reconnection",
+        {
+          ...granted,
+          subject: {
+            ...connected,
+            connection: { state: "needs_reconnection" },
+          },
+        },
+        refuse("needs_reconnection"),
+      ],
+      [
+        "refuses a new call made under a pin the tool no longer has",
+        { ...granted, ...withTool({ definitionHash: "pin-2" }) },
+        refuse("tool_unavailable"),
+      ],
+      [
+        "asks in an Agent's Run, whose Grants come with its own ticket",
+        { ...granted, ...inRun("active") },
+        ask,
+      ],
+    ])("%s", (_, changes, expected) => {
+      expect(decideAction({ ...call, ...changes })).toEqual(expected);
+    });
+  });
 });

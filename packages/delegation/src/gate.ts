@@ -9,7 +9,7 @@ import type {
   Refusal,
   RunUse,
 } from "./decision.js";
-import { decideAction } from "./decision.js";
+import { decideAction, isGrantableTool } from "./decision.js";
 import { isHandedIn } from "./handed-in.js";
 import type {
   ActionIntent,
@@ -150,7 +150,16 @@ export type Approve = {
   kind: "approve";
   actionId: string;
   fingerprint: string;
+  /**
+   * "künftig immer erlauben": also grants the Integration Action's tool on its Connection, in the same transaction.
+   * Only a grantable tool's; the tool's other open Approvals stay open (#260).
+   */
+  grant?: boolean;
 };
+/** `grant` was asked for an Action whose tool no Grant can cover: not an Integration write nunio lets be granted. */
+export class NotGrantableError extends StaleApprovalError {
+  override name = "NotGrantableError";
+}
 export type Deny = { kind: "deny"; actionId: string };
 export type Resolve = {
   kind: "resolve";
@@ -746,6 +755,36 @@ export function createGate({
     });
   }
 
+  /**
+   * The Connection and tool an Approval with "künftig immer erlauben" grants: only an Integration Action's, on the
+   * student's Connection, for a tool nunio offers now as a plain write.
+   */
+  async function grantOf(tx: Transaction, action: Row) {
+    if (action.kind !== "integration.call")
+      throw new NotGrantableError(`Action ${action.id} has no tool to grant`);
+    const { connectionId, integrationKey, toolName } =
+      action.args as Args<"integration.call">;
+    const connection = await tx.connection.findUnique({
+      where: { id: connectionId },
+      include: { integration: { select: { status: true } } },
+    });
+    const tool =
+      connection?.integration.status === "offered" &&
+      (await tx.integrationTool.findUnique({
+        where: { integrationKey_name: { integrationKey, name: toolName } },
+      }));
+    // The student grants the definition the card was asked under, never one re-reviewed since.
+    if (
+      !tool ||
+      !isGrantableTool(tool) ||
+      tool.definitionHash !== (action.args as Args<"integration.call">).pinHash
+    )
+      throw new NotGrantableError(
+        `Action ${action.id}'s tool ${toolName} can't be granted`,
+      );
+    return { connectionId, toolName };
+  }
+
   /** The executor for an Action's kind. */
   const executorOf = (kind: Kind) => {
     if (!executors)
@@ -848,263 +887,315 @@ export function createGate({
     };
   };
 
-  const gate = {
-    async perform(
-      p: Principal,
-      { key, intent }: { key: string; intent: ActionIntent },
-    ): Promise<ActionOutcome> {
-      const definition = definitions[intent?.kind as Kind];
-      if (!definition)
-        throw new InvalidIntentError(
-          `Unknown Action kind ${String(intent?.kind)}`,
+  /**
+   * `perform`, and `performGranted` with `grantedOnly`: then anything but a dispatch on a Grant records nothing and
+   * answers null.
+   */
+  async function performAs(
+    p: Principal,
+    { key, intent }: { key: string; intent: ActionIntent },
+    { grantedOnly = false }: { grantedOnly?: boolean } = {},
+  ): Promise<ActionOutcome | null> {
+    const definition = definitions[intent?.kind as Kind];
+    if (!definition)
+      throw new InvalidIntentError(
+        `Unknown Action kind ${String(intent?.kind)}`,
+      );
+    const { kind, ...raw } = intent;
+    const args = definition.parse(raw) as Args;
+    const parsed = { kind, ...args } as ActionIntent;
+    const { plain, toolArguments } = splitToolArguments(kind, args);
+
+    const next = await withOwner(db, p, async (tx, studentId) => {
+      // Serializes calls with one key, so a repeat waits for the first to commit and then sees its record.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${studentId}:${key}`}))`;
+      const run =
+        p.kind === "run"
+          ? await tx.run.findUnique({
+              where: { id: p.runId },
+            })
+          : null;
+      // The Agent before its Action, as pausing, ending, metering and deleting it lock them, so none deadlocks (#226).
+      if (run?.agentId)
+        await tx.$executeRaw`SELECT 1 FROM "agent" WHERE "id" = ${run.agentId} FOR UPDATE`;
+      // Settling writes the Action row first, so this lock keeps the Action and its Attempts read consistently.
+      await tx.$executeRaw`SELECT 1 FROM "action" WHERE "studentId" = ${studentId} AND "key" = ${key} FOR UPDATE`;
+      const existing = await findAction(tx, {
+        studentId_key: { studentId, key },
+      });
+      // An Integration Action's plain arguments hold no tool arguments, so their stored digest is compared too.
+      if (
+        existing &&
+        (canonical({ kind: existing.kind, args: existing.args }) !==
+          canonical({ kind: intent.kind, args: stored(plain) }) ||
+          (await otherArguments(tx, existing, parsed, toolArguments)))
+      ) {
+        throw new KeyConflictError(
+          `Key ${key} was used for a different Action`,
         );
-      const { kind, ...raw } = intent;
-      const args = definition.parse(raw) as Args;
-      const parsed = { kind, ...args } as ActionIntent;
-      const { plain, toolArguments } = splitToolArguments(kind, args);
-
-      const next = await withOwner(db, p, async (tx, studentId) => {
-        // Serializes calls with one key, so a repeat waits for the first to commit and then sees its record.
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${studentId}:${key}`}))`;
-        const run =
-          p.kind === "run"
-            ? await tx.run.findUnique({
-                where: { id: p.runId },
-              })
-            : null;
-        // The Agent before its Action, as pausing, ending, metering and deleting it lock them, so none deadlocks (#226).
-        if (run?.agentId)
-          await tx.$executeRaw`SELECT 1 FROM "agent" WHERE "id" = ${run.agentId} FOR UPDATE`;
-        // Settling writes the Action row first, so this lock keeps the Action and its Attempts read consistently.
-        await tx.$executeRaw`SELECT 1 FROM "action" WHERE "studentId" = ${studentId} AND "key" = ${key} FOR UPDATE`;
-        const existing = await findAction(tx, {
-          studentId_key: { studentId, key },
-        });
-        // An Integration Action's plain arguments hold no tool arguments, so their stored digest is compared too.
+      }
+      if (existing?.status === "dispatching") {
         if (
-          existing &&
-          (canonical({ kind: existing.kind, args: existing.args }) !==
-            canonical({ kind: intent.kind, args: stored(plain) }) ||
-            (await otherArguments(tx, existing, parsed, toolArguments)))
+          clock.now().getTime() - inFlight(existing).startedAt.getTime() <
+          staleMs
         ) {
-          throw new KeyConflictError(
-            `Key ${key} was used for a different Action`,
+          throw new DelegationUnavailable(
+            `Action ${existing.id} is being dispatched`,
           );
         }
-        if (existing?.status === "dispatching") {
-          if (
-            clock.now().getTime() - inFlight(existing).startedAt.getTime() <
-            staleMs
-          ) {
-            throw new DelegationUnavailable(
-              `Action ${existing.id} is being dispatched`,
-            );
-          }
-          return { recover: jobOf(existing, studentId) } as const;
-        }
-        if (existing && existing.status !== "awaiting_approval")
-          return { outcome: outcomeOf(existing) } as const;
+        return { recover: jobOf(existing, studentId) } as const;
+      }
+      if (existing && existing.status !== "awaiting_approval")
+        return { outcome: outcomeOf(existing) } as const;
 
-        // Read authority only after the lock, including changes committed while we waited.
-        const agent = run?.agentId ? await agentOf(tx, run.agentId) : null;
-        const subject = await subjectOf(tx, parsed);
-        const now = clock.now();
-        let planCheck: PlanVerdict | null = null;
-        if (agent && subject && isBlock(parsed)) {
-          if (!planRules)
-            throw new Error(
-              "createDelegation needs planRules to decide an Agent's Study Block Actions",
-            );
-          planCheck = await planRules.check(tx, parsed, now);
-        }
-        // When a free-text Agent's new Task would be due, which Automatisch asks for within the next 24 hours.
-        let taskDue: Date | null = null;
-        if (agent && subject && parsed.kind === "task.create") {
-          if (!planRules)
-            throw new Error(
-              "createDelegation needs planRules to decide an Agent's Task Actions",
-            );
-          taskDue = parsed.obligationId
-            ? ((await deadlineOf?.(studentId, parsed.obligationId)) ?? null)
-            : await planRules.taskDue(tx, parsed);
-        }
-        // Counted under the Agent's lock, for a new call only: an Action already asked was counted when it was.
-        const runUse: RunUse | null =
-          run && agent && !existing
-            ? {
-                calls: await tx.action.count({ where: { runId: run.id } }),
-                // Its key is `runId:step:call`, so a step's calls share the key up to the call.
-                stepCalls: await tx.action.count({
-                  where: {
-                    runId: run.id,
-                    key: { startsWith: key.slice(0, key.lastIndexOf(":") + 1) },
-                  },
-                }),
-                approvals: await tx.approval.count({
-                  where: { action: { runId: run.id } },
-                }),
-                openApprovals: await tx.action.count({
-                  where: { ...openApprovalAt(now), run: { agentId: agent.id } },
-                }),
-                // An Approval it asked is still applied once it ended; only a new call is refused.
-                ended: run.status !== null && run.status !== "running",
-              }
-            : null;
-        const fingerprint = subject
-          ? (definition.fingerprint as (a: Args, s: Subject) => string)(
-              args,
-              subject,
-            )
-          : "";
-        const decision: Decision = decideAction({
-          intent: { kind: intent.kind, args },
-          subject,
-          fingerprint,
-          now,
-          agent,
-          // Removing a block places nothing, and a Task Action has no time, so neither enters Protected Time.
-          intoProtectedTime:
-            intent.kind !== "studyBlock.remove" &&
-            (await intoProtectedTime(tx, args as { start?: Date; end?: Date })),
-          planCheck,
-          taskDue,
-          runUse,
-          inRun: Boolean(run),
-          approval: existing?.approval
-            ? {
-                id: existing.approval.id,
-                decision: existing.approval.decision as
-                  | "approved"
-                  | "denied"
-                  | null,
-                fingerprint: existing.approval.fingerprint,
-                expiresAt: existing.approval.expiresAt,
-              }
-            : null,
+      // Read authority only after the lock, including changes committed while we waited.
+      const agent = run?.agentId ? await agentOf(tx, run.agentId) : null;
+      const subject = await subjectOf(tx, parsed);
+      const now = clock.now();
+      let planCheck: PlanVerdict | null = null;
+      if (agent && subject && isBlock(parsed)) {
+        if (!planRules)
+          throw new Error(
+            "createDelegation needs planRules to decide an Agent's Study Block Actions",
+          );
+        planCheck = await planRules.check(tx, parsed, now);
+      }
+      // A Chat's new Integration Action offered as granted reads its Connection's Grant and the granted writes its turn
+      // already made, whose keys share `chatId:answerId:`; under a lock on that prefix, so the turn's calls are counted
+      // in turn. A write the Chat asks never reads it, so it is never sent on a Grant set meanwhile.
+      let connectionGrant: { id: string } | null = null;
+      let grantedWrites = 0;
+      if (
+        grantedOnly &&
+        !run &&
+        !existing &&
+        subject &&
+        parsed.kind === "integration.call"
+      ) {
+        const turn = key.slice(0, key.lastIndexOf(":") + 1);
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${studentId}:${turn}`}))`;
+        connectionGrant = await tx.grant.findUnique({
+          where: {
+            connectionId_toolName: {
+              connectionId: parsed.connectionId,
+              toolName: parsed.toolName,
+            },
+          },
+          select: { id: true },
         });
-        // Asking keeps the record as it is: an unanswered request stays open with what the student was shown.
-        if (existing && decision.outcome === "await_approval")
-          return { outcome: outcomeOf(existing) } as const;
-
-        const actionId = existing?.id ?? randomUUID();
-        if (!existing) {
-          await tx.action.create({
-            data: {
-              id: actionId,
-              studentId,
-              runId: run?.id ?? null,
-              key,
-              kind: intent.kind,
-              args: stored(plain) as object,
-              // Kept only while its Connection is the student's: a call refused as not theirs keeps nothing.
-              ...(toolArguments &&
-                subject && {
-                  argsHash: await digestOf(tx, parsed, toolArguments),
-                  sealedArgs: await needActionArgs().seal(
-                    tx,
-                    {
-                      id: actionId,
-                      connectionId: (parsed as Args<"integration.call">)
-                        .connectionId,
-                    },
-                    toolArguments,
-                  ),
-                }),
-              status:
-                decision.outcome === "await_approval"
-                  ? "awaiting_approval"
-                  : "refused",
-            },
-          });
-          await event(tx, studentId, actionId, "proposed", { fingerprint });
-        }
-        if (decision.outcome === "refuse") {
-          await tx.action.update({
-            where: { id: actionId },
-            data: { status: "refused", refusal: decision.reason },
-          });
-          await event(tx, studentId, actionId, "refused", {
-            reason: decision.reason,
-          });
-          return {
-            outcome: outcomeOf((await findAction(tx, { id: actionId }))!),
-          } as const;
-        }
-        if (decision.outcome === "await_approval") {
-          const obligationId =
-            subject && "obligationId" in subject ? subject.obligationId : null;
-          const deadline =
-            obligationId && deadlineOf
-              ? await deadlineOf(studentId, obligationId)
-              : null;
-          const expiresAt = new Date(
-            Math.min(
-              now.getTime() + approvalMs,
-              deadline?.getTime() ?? Infinity,
-            ),
+        grantedWrites = await tx.action.count({
+          where: {
+            kind: "integration.call",
+            key: { startsWith: turn },
+            grantId: { not: null },
+          },
+        });
+      }
+      // When a free-text Agent's new Task would be due, which Automatisch asks for within the next 24 hours.
+      let taskDue: Date | null = null;
+      if (agent && subject && parsed.kind === "task.create") {
+        if (!planRules)
+          throw new Error(
+            "createDelegation needs planRules to decide an Agent's Task Actions",
           );
-          await tx.approval.create({
-            data: {
-              id: randomUUID(),
-              studentId,
-              actionId,
-              fingerprint,
-              expiresAt,
-            },
-          });
-          await event(tx, studentId, actionId, "approval_requested", {
-            fingerprint,
-            expiresAt,
-          });
-          return {
-            outcome: outcomeOf((await findAction(tx, { id: actionId }))!),
-          } as const;
-        }
-        const attemptId = randomUUID(),
-          idempotencyKey = `${actionId}:${(existing?.attempts.length ?? 0) + 1}`;
-        // The block a move or removal is for, as decided on; the executor acts only if it is still there.
-        const block =
-          subject && "start" in subject
-            ? { start: subject.start, end: subject.end }
-            : undefined;
+        taskDue = parsed.obligationId
+          ? ((await deadlineOf?.(studentId, parsed.obligationId)) ?? null)
+          : await planRules.taskDue(tx, parsed);
+      }
+      // Counted under the Agent's lock, for a new call only: an Action already asked was counted when it was.
+      const runUse: RunUse | null =
+        run && agent && !existing
+          ? {
+              calls: await tx.action.count({ where: { runId: run.id } }),
+              // Its key is `runId:step:call`, so a step's calls share the key up to the call.
+              stepCalls: await tx.action.count({
+                where: {
+                  runId: run.id,
+                  key: { startsWith: key.slice(0, key.lastIndexOf(":") + 1) },
+                },
+              }),
+              approvals: await tx.approval.count({
+                where: { action: { runId: run.id } },
+              }),
+              openApprovals: await tx.action.count({
+                where: { ...openApprovalAt(now), run: { agentId: agent.id } },
+              }),
+              // An Approval it asked is still applied once it ended; only a new call is refused.
+              ended: run.status !== null && run.status !== "running",
+            }
+          : null;
+      const fingerprint = subject
+        ? (definition.fingerprint as (a: Args, s: Subject) => string)(
+            args,
+            subject,
+          )
+        : "";
+      const decision: Decision = decideAction({
+        intent: { kind: intent.kind, args },
+        subject,
+        fingerprint,
+        now,
+        agent,
+        // Removing a block places nothing, and a Task Action has no time, so neither enters Protected Time.
+        intoProtectedTime:
+          intent.kind !== "studyBlock.remove" &&
+          (await intoProtectedTime(tx, args as { start?: Date; end?: Date })),
+        planCheck,
+        taskDue,
+        runUse,
+        inRun: Boolean(run),
+        connectionGrant,
+        grantedWrites,
+        approval: existing?.approval
+          ? {
+              id: existing.approval.id,
+              decision: existing.approval.decision as
+                | "approved"
+                | "denied"
+                | null,
+              fingerprint: existing.approval.fingerprint,
+              expiresAt: existing.approval.expiresAt,
+            }
+          : null,
+      });
+      if (
+        grantedOnly &&
+        !(decision.outcome === "dispatch" && "grantId" in decision.authority)
+      )
+        return { outcome: null } as const;
+      // Asking keeps the record as it is: an unanswered request stays open with what the student was shown.
+      if (existing && decision.outcome === "await_approval")
+        return { outcome: outcomeOf(existing) } as const;
+
+      const actionId = existing?.id ?? randomUUID();
+      if (!existing) {
+        await tx.action.create({
+          data: {
+            id: actionId,
+            studentId,
+            runId: run?.id ?? null,
+            key,
+            kind: intent.kind,
+            args: stored(plain) as object,
+            // Kept only while its Connection is the student's: a call refused as not theirs keeps nothing.
+            ...(toolArguments &&
+              subject && {
+                argsHash: await digestOf(tx, parsed, toolArguments),
+                sealedArgs: await needActionArgs().seal(
+                  tx,
+                  {
+                    id: actionId,
+                    connectionId: (parsed as Args<"integration.call">)
+                      .connectionId,
+                  },
+                  toolArguments,
+                ),
+              }),
+            status:
+              decision.outcome === "await_approval"
+                ? "awaiting_approval"
+                : "refused",
+          },
+        });
+        await event(tx, studentId, actionId, "proposed", { fingerprint });
+      }
+      if (decision.outcome === "refuse") {
         await tx.action.update({
           where: { id: actionId },
-          data: { status: "dispatching", ...decision.authority },
+          data: { status: "refused", refusal: decision.reason },
         });
-        await tx.attempt.create({
-          data: {
-            id: attemptId,
-            studentId,
-            actionId,
-            idempotencyKey,
-            startedAt: now,
-          },
-        });
-        // A Preference it breaks on Immer erlaubt is noted for the Run's Activity.
-        await event(tx, studentId, actionId, "dispatched", {
-          ...decision.authority,
-          attemptId,
-          ...(block && { block }),
-          ...(decision.brokenPreferences && {
-            brokenPreferences: decision.brokenPreferences,
-          }),
+        await event(tx, studentId, actionId, "refused", {
+          reason: decision.reason,
         });
         return {
-          dispatch: {
+          outcome: outcomeOf((await findAction(tx, { id: actionId }))!),
+        } as const;
+      }
+      if (decision.outcome === "await_approval") {
+        const obligationId =
+          subject && "obligationId" in subject ? subject.obligationId : null;
+        const deadline =
+          obligationId && deadlineOf
+            ? await deadlineOf(studentId, obligationId)
+            : null;
+        const expiresAt = new Date(
+          Math.min(now.getTime() + approvalMs, deadline?.getTime() ?? Infinity),
+        );
+        await tx.approval.create({
+          data: {
+            id: randomUUID(),
             studentId,
             actionId,
-            attemptId,
-            idempotencyKey,
-            kind,
-            intent: parsed,
-            block,
+            fingerprint,
+            expiresAt,
           },
+        });
+        await event(tx, studentId, actionId, "approval_requested", {
+          fingerprint,
+          expiresAt,
+        });
+        return {
+          outcome: outcomeOf((await findAction(tx, { id: actionId }))!),
         } as const;
+      }
+      const attemptId = randomUUID(),
+        idempotencyKey = `${actionId}:${(existing?.attempts.length ?? 0) + 1}`;
+      // The block a move or removal is for, as decided on; the executor acts only if it is still there.
+      const block =
+        subject && "start" in subject
+          ? { start: subject.start, end: subject.end }
+          : undefined;
+      await tx.action.update({
+        where: { id: actionId },
+        data: { status: "dispatching", ...decision.authority },
       });
-      if (next.outcome) return next.outcome;
-      if (next.recover) return recover(next.recover);
-      return dispatch(next.dispatch!);
-    },
+      await tx.attempt.create({
+        data: {
+          id: attemptId,
+          studentId,
+          actionId,
+          idempotencyKey,
+          startedAt: now,
+        },
+      });
+      // A Preference it breaks on Immer erlaubt is noted for the Run's Activity.
+      await event(tx, studentId, actionId, "dispatched", {
+        ...decision.authority,
+        attemptId,
+        ...(block && { block }),
+        ...(decision.brokenPreferences && {
+          brokenPreferences: decision.brokenPreferences,
+        }),
+      });
+      return {
+        dispatch: {
+          studentId,
+          actionId,
+          attemptId,
+          idempotencyKey,
+          kind,
+          intent: parsed,
+          block,
+        },
+      } as const;
+    });
+    if (next.outcome !== undefined) return next.outcome;
+    if (next.recover) return recover(next.recover);
+    return dispatch(next.dispatch!);
+  }
+
+  const gate = {
+    perform: (p: Principal, req: { key: string; intent: ActionIntent }) =>
+      performAs(p, req) as Promise<ActionOutcome>,
+
+    /**
+     * Performs an Integration Action only on its Connection's Grant, as a Chat's write runs in its turn without a card.
+     * When the gate would ask or refuse instead, nothing is recorded and it answers null: the call is then asked.
+     */
+    performGranted: (
+      p: Principal,
+      req: { key: string; intent: ActionIntent },
+    ) => performAs(p, req, { grantedOnly: true }),
 
     async decide(
       student: Principal,
@@ -1156,6 +1247,8 @@ export function createGate({
               `Action ${action.id} was shown with another fingerprint`,
             );
           }
+          const grant =
+            d.kind === "approve" && d.grant ? await grantOf(tx, action) : null;
           // An Agent's Approval expires lazily (ADR-0006), so any late decision is refused; a Chat's late denial is
           // still recorded.
           if (
@@ -1180,8 +1273,15 @@ export function createGate({
                 where: { id: action.id },
                 data: { status: "refused", refusal: "approval_denied" },
               });
+            // One Grant per Connection and tool: granting it again keeps the one there.
+            if (grant)
+              await tx.grant.createMany({
+                data: [{ id: randomUUID(), studentId, ...grant }],
+                skipDuplicates: true,
+              });
             await event(tx, studentId, action.id, decision, {
               approvalId: approval.id,
+              ...(grant && { granted: true }),
             });
           }
         }

@@ -1541,6 +1541,100 @@ test("when sending the decisions fails, they stay noted and the last card sends 
   expect((sent[1] as { decisions: unknown[] }).decisions).toHaveLength(2);
 });
 
+test("when a write can no longer be Immer erlaubt, its grant is dropped, nunio says why, and Annehmen sends it without", async () => {
+  /** A write asked on its card, grantable or not as the catalog has it now. */
+  const answer = (grantable: boolean) => ({
+    id: "answer-1",
+    role: "assistant",
+    text: "Soll ich die Seite anlegen?",
+    parts: [
+      { type: "text", text: "Soll ich die Seite anlegen?" },
+      {
+        type: "tool-integrationCall",
+        toolCallId: "call-1",
+        input: {},
+        approvalId: "approval-1",
+        integration: {
+          key: "testnotizen",
+          name: "Testnotizen",
+          logo: "/integrations/testnotizen.svg",
+        },
+        tool: {
+          name: "notes.create_page",
+          label: "Seite anlegen",
+          headlineArgument: "title",
+          grantable,
+        },
+        action: {
+          id: "action-1",
+          fingerprint: "fingerprint-1",
+          expiresAt: "2099-01-01T00:00:00Z",
+          status: "awaiting_approval",
+          decision: null,
+          arguments: { title: "Woche 3" },
+        },
+      },
+    ],
+    createdAt: "2026-11-10T09:48:00Z",
+    citations: [],
+    model: null,
+  });
+  // Reclassified after the card was asked: the next read shows it can't be granted.
+  let grantable = true;
+  api.route("GET", "/api/me/chats/chat-1", () =>
+    Response.json({ id: "chat-1", courses: [], messages: [answer(grantable)] }),
+  );
+  const sent: unknown[] = [];
+  api.route("POST", "/api/me/chats/chat-1/messages/stream", async (request) => {
+    sent.push(await request.json());
+    if (sent.length === 1) {
+      grantable = false;
+      return Response.json({ error: "not_grantable" }, { status: 422 });
+    }
+    return reportStream({ id: "report-1", text: "Die Seite ist angelegt." });
+  });
+  mount("chat-1");
+  await chatLoaded();
+  const user = userEvent.setup();
+  const card = () => screen.getByRole("region", { name: "Freigabe nötig" });
+  await screen.findByRole("region", { name: "Freigabe nötig" });
+  await user.click(within(card()).getByRole("checkbox"));
+  await user.click(within(card()).getByRole("button", { name: "Annehmen" }));
+
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "„Künftig immer erlauben“ ist für dieses Werkzeug nicht mehr möglich",
+  );
+  await waitFor(() =>
+    expect(within(card()).queryByRole("checkbox")).toBeNull(),
+  );
+  await user.click(within(card()).getByRole("button", { name: "Annehmen" }));
+
+  expect(await screen.findByText("Die Seite ist angelegt.")).toBeTruthy();
+  expect(sent).toEqual([
+    {
+      decisions: [
+        {
+          approvalId: "approval-1",
+          decision: "approve",
+          fingerprint: "fingerprint-1",
+          grant: true,
+        },
+      ],
+      model: "sonnet-5.5",
+    },
+    {
+      decisions: [
+        {
+          approvalId: "approval-1",
+          decision: "approve",
+          fingerprint: "fingerprint-1",
+        },
+      ],
+      model: "sonnet-5.5",
+    },
+  ]);
+});
+
 test("an Action nunio could not confirm is asked about first, and the answer is saved at once", async () => {
   const answer = (id: string, proposal: unknown) => ({
     id,

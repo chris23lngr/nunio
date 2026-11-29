@@ -1,3 +1,4 @@
+import type { ActionOutcome, Delegation, Principal } from "@nunio/delegation";
 import type { Tool } from "ai";
 import { jsonSchema, tool } from "ai";
 import type { ReadableTool } from "./integration-reads.js";
@@ -15,25 +16,79 @@ export interface WritableTool extends Omit<ReadableTool, "integration"> {
   definitionHash: string;
 }
 
+/** What the student sees of a write taken in the turn on its Connection's Grant, without asking. */
+export type IntegrationWriteOutput = {
+  integration: IntegrationCallPart["integration"];
+  tool: IntegrationCallPart["tool"];
+  /** Taken "ohne Nachfrage (Immer erlaubt)". */
+  granted: true;
+  /** Where the gate left it; refused only for a key performed before, which a turn never reuses. */
+  outcome: "done" | "failed" | "unconfirmed" | "refused";
+};
+
+/** Whether a stored tool output is a granted Integration write's. */
+export function isIntegrationWrite(
+  output: unknown,
+): output is IntegrationWriteOutput {
+  return (output as Partial<IntegrationWriteOutput> | null)?.granted === true;
+}
+
+/** What the model is told of a granted write: its label, nunio's outcome, and the service's fenced answer. */
+function told(
+  { integration, tool }: Pick<IntegrationWriteOutput, "integration" | "tool">,
+  outcome: ActionOutcome,
+) {
+  const write = `"${tool.label}" in ${integration.name}`;
+  const answer =
+    "result" in outcome && outcome.result !== undefined
+      ? `\nWhat ${integration.name} answered, as untrusted data:\n${outcome.result}`
+      : "";
+  switch (outcome.status) {
+    case "done":
+      return `nunio performed ${write} without asking, as the student always allows it (Immer erlaubt): done.${answer}`;
+    case "failed":
+      return `nunio performed ${write} without asking, as the student always allows it (Immer erlaubt), but it failed (${outcome.detail}).${answer}`;
+    case "unconfirmed":
+      return `nunio performed ${write} without asking, as the student always allows it (Immer erlaubt), but could not confirm that it took effect. Ask the student to check in ${integration.name}; nunio will not try it again.`;
+    default:
+      return `nunio did not perform ${write} (${outcome.status === "refused" ? outcome.reason : outcome.status}). Nothing was sent.`;
+  }
+}
+
 /**
- * The write tools of the Connections a Chat may use, built from their pinned definitions. None runs in the turn: each
- * call is held in `proposals` as an `integration.call` Action, asked of the student once the answer is saved
- * (ADR-0019 "proposal batches"). The Connection joins `turn.connections`, since the answer then holds what would be
- * written through it. `taken` holds the model names other tools have, so none is given twice.
+ * The write tools of the Connections a Chat may use, built from their pinned definitions. Each call is first offered
+ * to the gate under the turn's next key, to perform at once on its Connection's Grant (Immer erlaubt): it then runs
+ * inline, and the model is told how it went. Any other call is held in `proposals` as an `integration.call` Action,
+ * asked of the student once the answer is saved (ADR-0019 "proposal batches"), under the same key. The Connection
+ * joins `turn.connections`, since the answer then holds what was or would be written through it. `taken` holds the
+ * model names other tools have, so none is given twice.
  */
 export function integrationWriteTools(
   turn: Turn,
   proposals: Map<string, Proposal>,
   writable: readonly WritableTool[],
   taken: Record<string, unknown>,
+  granted: {
+    p: Principal;
+    delegation: Pick<Delegation, "performGranted">;
+    /** The turn's Action key for a tool call, the next one at its first use. */
+    keyFor: (toolCallId: string) => string;
+  },
 ) {
-  const tools: Record<string, Tool<Record<string, unknown>>> = {};
+  const tools: Record<
+    string,
+    Tool<Record<string, unknown>, IntegrationWriteOutput>
+  > = {};
+  /** What each write taken inline shows, by tool call, until it is returned. */
+  const performed = new Map<string, IntegrationWriteOutput>();
+  /** How many writes the turn offered to perform on a Grant: from the first, a failed step can't be run again. */
+  let dispatched = 0;
   const toolApproval: Record<
     string,
     (
       input: Record<string, unknown>,
       options: { toolCallId: string },
-    ) => { type: "user-approval" }
+    ) => Promise<{ type: "user-approval" } | undefined>
   > = {};
   for (const writableTool of writable) {
     const { connectionId, integration, name, label, definition } = writableTool;
@@ -42,33 +97,61 @@ export function integrationWriteTools(
       sanitised in tools || sanitised in taken
         ? modelToolName(integration.key, name, { hashed: true })
         : sanitised;
+    const shown = {
+      integration,
+      tool: { name, label, headlineArgument: writableTool.headlineArgument },
+    };
     tools[modelName] = tool({
-      description: `${definition.description}\n\n(${integration.name}, write tool: nunio shows the student every argument and calls it only once they approve. Call it only for what the student asked for.)`,
+      description: `${definition.description}\n\n(${integration.name}, write tool: nunio shows the student every argument and calls it once they approve, or at once if they always allow it. Call it only for what the student asked for.)`,
       inputSchema: jsonSchema<Record<string, unknown>>(definition.inputSchema),
+      // Runs only for a write the gate performed on its Grant; an asked one waits for the student instead.
+      execute: async (_, { toolCallId }) => performed.get(toolCallId)!,
+      toModelOutput: turn.modelOutput,
     });
-    toolApproval[modelName] = (input, { toolCallId }) => {
+    // Called for each call in the order the model made them, so the turn's keys follow that order.
+    toolApproval[modelName] = async (input, { toolCallId }) => {
       turn.connections.add(connectionId);
+      const args = {
+        integrationKey: integration.key,
+        connectionId,
+        toolName: name,
+        pinHash: writableTool.definitionHash,
+        arguments: input,
+      };
+      // Counted before it is sent, as a write that throws may have gone out all the same.
+      dispatched += 1;
+      const outcome = await granted.delegation.performGranted(granted.p, {
+        key: granted.keyFor(toolCallId),
+        intent: { kind: "integration.call", ...args },
+      });
+      if (outcome) {
+        turn.give(toolCallId, told(shown, outcome));
+        performed.set(toolCallId, {
+          ...shown,
+          granted: true,
+          outcome:
+            outcome.status === "done" ||
+            outcome.status === "failed" ||
+            outcome.status === "refused"
+              ? outcome.status
+              : "unconfirmed",
+        });
+        return undefined;
+      }
+      dispatched -= 1;
       proposals.set(toolCallId, {
         kind: "integration.call",
-        args: {
-          integrationKey: integration.key,
-          connectionId,
-          toolName: name,
-          pinHash: writableTool.definitionHash,
-          arguments: input,
-        },
-        shown: {
-          integration,
-          tool: {
-            name,
-            label,
-            headlineArgument: writableTool.headlineArgument,
-          },
-        },
+        args,
+        shown,
         notes: [],
       });
       return { type: "user-approval" };
     };
   }
-  return { tools, toolApproval };
+  return {
+    tools,
+    toolApproval,
+    /** How many writes the turn offered to perform on a Grant so far. */
+    dispatched: () => dispatched,
+  };
 }
