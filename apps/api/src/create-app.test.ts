@@ -14712,6 +14712,39 @@ describe("a Chat reading through its Connections (#291)", () => {
       expect(answer.derivedFromConnections).toEqual([chat.connectionId]);
     });
 
+    it("counts a granted write that failed toward the answer's 3", async () => {
+      const chat = await readingChat("lea-granted-failed");
+      await setMode(chat.headers, "notes.create_page", "always_allowed");
+      fake.script("notes.create_page", {
+        kind: "tool-error",
+        message: "Seite existiert schon.",
+      });
+
+      const { answerId, parts } = await askToWrite(
+        chat,
+        ...[1, 2, 3, 4].map(
+          (n) =>
+            ["testnotizen__notes_create_page", pageTitled(`Woche ${n}`)] as [
+              string,
+              unknown,
+            ],
+        ),
+      );
+
+      expect(
+        parts
+          .filter((part) => part.type === "tool-integrationWrite")
+          .map((part) => (part.output as { outcome: string }).outcome),
+      ).toEqual(["failed", "done", "done"]);
+      const actions = await actionsOf(chat.chatId, answerId);
+      expect(actions.map((a) => a.status)).toEqual([
+        "failed",
+        "done",
+        "done",
+        "awaiting_approval",
+      ]);
+    });
+
     it("keys inline granted and asked writes with one counter, and refuses a repeated key with other arguments", async () => {
       const chat = await readingChat("lea-granted-keys");
       await setMode(chat.headers, "notes.create_page", "always_allowed");
