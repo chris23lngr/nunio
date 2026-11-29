@@ -773,7 +773,12 @@ export function createGate({
       (await tx.integrationTool.findUnique({
         where: { integrationKey_name: { integrationKey, name: toolName } },
       }));
-    if (!tool || !isGrantableTool(tool))
+    // The student grants the definition the card was asked under, never one re-reviewed since.
+    if (
+      !tool ||
+      !isGrantableTool(tool) ||
+      tool.definitionHash !== (action.args as Args<"integration.call">).pinHash
+    )
       throw new NotGrantableError(
         `Action ${action.id}'s tool ${toolName} can't be granted`,
       );
@@ -955,11 +960,18 @@ export function createGate({
           );
         planCheck = await planRules.check(tx, parsed, now);
       }
-      // A Chat's new Integration Action reads its Connection's Grant and the granted writes its turn already made,
-      // whose keys share `chatId:answerId:`; under a lock on that prefix, so the turn's calls are counted in turn.
+      // A Chat's new Integration Action offered as granted reads its Connection's Grant and the granted writes its turn
+      // already made, whose keys share `chatId:answerId:`; under a lock on that prefix, so the turn's calls are counted
+      // in turn. A write the Chat asks never reads it, so it is never sent on a Grant set meanwhile.
       let connectionGrant: { id: string } | null = null;
       let grantedWrites = 0;
-      if (!run && !existing && subject && parsed.kind === "integration.call") {
+      if (
+        grantedOnly &&
+        !run &&
+        !existing &&
+        subject &&
+        parsed.kind === "integration.call"
+      ) {
         const turn = key.slice(0, key.lastIndexOf(":") + 1);
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${studentId}:${turn}`}))`;
         connectionGrant = await tx.grant.findUnique({
