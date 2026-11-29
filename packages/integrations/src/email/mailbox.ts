@@ -1,6 +1,8 @@
 import { isIP } from "node:net";
+import type { ImapFlowOptions } from "imapflow";
 import { ImapFlow } from "imapflow";
 import nodemailer from "nodemailer";
+import { isReadableFolder } from "./folders.js";
 import type { MailServer } from "./providers.js";
 import type { Lookup, MailTls } from "./servers.js";
 import { MailServerRefused, mailTls, resolvePublicHost } from "./servers.js";
@@ -158,6 +160,8 @@ export function imapClient(
   username: string,
   password: string,
   imapAt: MailEndpoint,
+  /** Where the client logs, every command it sends included; a test seam. */
+  logger: ImapFlowOptions["logger"] = false,
 ): ImapFlow {
   const imap = new ImapFlow({
     host: imapAt.address,
@@ -170,7 +174,7 @@ export function imapClient(
     connectionTimeout: CONNECTION_TIMEOUT,
     greetingTimeout: CONNECTION_TIMEOUT,
     socketTimeout: CONNECTION_TIMEOUT * 2,
-    logger: false,
+    logger,
   });
   // A failed connection also reports itself as an "error" event; the rejected promise handles it.
   imap.on("error", () => {});
@@ -187,10 +191,17 @@ async function imapFolders(
   try {
     await imap.connect();
     const listed = await imap.list();
+    // Other users' and shared folders aren't the student's to hand to nunio.
+    const { other, shared } = imap.namespaces ?? {};
+    const foreign = [...(other || []), ...(shared || [])].map((n) => n.prefix);
     await imap.logout();
     return (
       listed
-        .filter((folder) => !folder.flags.has("\\Noselect"))
+        .filter(
+          (folder) =>
+            !folder.flags.has("\\Noselect") &&
+            isReadableFolder(folder.path, foreign),
+        )
         .map((folder) => ({
           path: folder.path,
           name: folder.name,

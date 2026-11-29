@@ -5,7 +5,7 @@ import type { PrismaClient } from "@nunio/db";
 import type { Delegation, Principal, Transaction } from "@nunio/delegation";
 import { withOwner } from "@nunio/delegation";
 import type { IntegrationReads } from "@nunio/integrations";
-import { emailSearchDefinition } from "@nunio/integrations";
+import { offeredDefinition } from "@nunio/integrations";
 import type { SourceKeys } from "@nunio/keys";
 import type {
   Citation,
@@ -386,10 +386,10 @@ export function createChats({
               label: tool.label,
               class: tool.class,
               headlineArgument: tool.headlineArgument,
-              definition:
-                integration.kind === "email" && tool.name === "email.search"
-                  ? emailSearchDefinition(definition, folders)
-                  : definition,
+              definition: offeredDefinition(
+                { kind: integration.kind, folders },
+                { name: tool.name, definition },
+              ),
               definitionHash: tool.definitionHash,
             };
           }),

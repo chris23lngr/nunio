@@ -36,6 +36,8 @@ export interface SeedMail {
   inReplyTo?: string;
   references?: string;
   attachments?: { filename: string; content: string | Buffer }[];
+  /** The whole RFC 822 message to append instead of one composed from the fields above. */
+  raw?: string;
   /** IMAP flags such as `\Seen`; a seeded mail is unread by default. */
   flags?: string[];
 }

@@ -6,7 +6,7 @@ import { READ_RESULT_MAX_CHARACTERS } from "../shape.js";
 import { createCertificate } from "../testing/certificate.js";
 import type { FakeMailServer, MailAccount } from "../testing.js";
 import { startFakeMailServer } from "../testing.js";
-import { emailSearchDefinition, openEmailReads } from "./reads.js";
+import { openEmailReads } from "./reads.js";
 
 let mail: FakeMailServer;
 const defaultCAs = getCACertificates("default");
@@ -34,8 +34,13 @@ async function mailbox() {
   return mail.createAccount(`student${accounts}@uni.test`, "richtig");
 }
 
-/** A read session on the account, reading only `folders`. */
-function readsOf(account: MailAccount, folders = ["INBOX"]) {
+/** A read session on the account, reading only `folders`; every command it sends goes to `commands`, if given. */
+function readsOf(
+  account: MailAccount,
+  folders = ["INBOX"],
+  commands?: string[],
+) {
+  const ignore = () => {};
   return openEmailReads(
     async () => ({
       username: account.address,
@@ -43,7 +48,21 @@ function readsOf(account: MailAccount, folders = ["INBOX"]) {
       imap: { host: "mail.uni.test", port: mail.imap.implicitTls.port },
       folders,
     }),
-    { fakes: true, lookup, timeoutMs: READ_TIMEOUT_MS },
+    {
+      fakes: true,
+      lookup,
+      timeoutMs: READ_TIMEOUT_MS,
+      logger: commands && {
+        debug: (entry: { src?: string; msg?: string }) => {
+          // A command as sent, without its tag.
+          if (entry.src === "c" && entry.msg)
+            commands.push(entry.msg.replace(/^\S+ /, ""));
+        },
+        info: ignore,
+        warn: ignore,
+        error: ignore,
+      },
+    },
   );
 }
 
@@ -263,6 +282,78 @@ describe("email.search", () => {
     ).toEqual(["Neu"]);
   });
 
+  it("asks for the dates of the hits as a packed UID set", async () => {
+    const student = await mailbox();
+    for (let n = 1; n <= 30; n++)
+      await mail.seed(student, "INBOX", {
+        from: "kurs@uni.test",
+        to: student.address,
+        subject: `Mail ${n}`,
+        text: "x",
+      });
+    const commands: string[] = [];
+    const session = readsOf(student, ["INBOX"], commands);
+
+    await session.read("email.search", {}, { signal });
+    await session.close();
+
+    expect(commands).toContain("UID FETCH 1:30 (UID INTERNALDATE)");
+    expect(commands.some((c) => c.includes("1,2,3"))).toBe(false);
+  });
+
+  it("keeps a hit with a huge subject or recipient list, clamped", async () => {
+    const student = await mailbox();
+    await mail.seed(student, "INBOX", {
+      from: "kurs@uni.test",
+      to: student.address,
+      subject: "Älter",
+      text: "x",
+      date: day("2026-11-01"),
+    });
+    await mail.seed(student, "INBOX", {
+      from: "spam@uni.test",
+      to: Array.from({ length: 400 }, (_, n) => `empfaenger${n}@uni.test`),
+      subject: "Betreff ".repeat(4_000),
+      text: "x",
+      date: day("2026-11-20"),
+    });
+
+    const { hits, truncated } = await search(student, {});
+
+    expect(truncated).toBe(false);
+    expect(hits.map((h) => h.subject.slice(0, 7))).toEqual([
+      "Betreff",
+      "Älter",
+    ]);
+    expect(hits[0]!.subject.length).toBeLessThanOrEqual(301);
+    expect(hits[0]!.to).toHaveLength(11);
+    expect(hits[0]!.to.at(-1)).toBe("+390 more");
+  });
+
+  it("refuses a sender or text with a line break or NUL, without reconnecting", async () => {
+    const student = await mailbox();
+    const commands: string[] = [];
+    const session = readsOf(student, ["INBOX"], commands);
+
+    for (const args of [
+      { sender: "a@uni.test\r\nA1 DELETE INBOX" },
+      { text: "x\u0000y" },
+    ]) {
+      const refused = await session.read("email.search", args, { signal });
+      expect(refused).toEqual({
+        outcome: "failed",
+        text: expect.stringMatching(/^Refused: /),
+      });
+    }
+    expect((await session.read("email.search", {}, { signal })).outcome).toBe(
+      "answered",
+    );
+    await session.close();
+
+    expect(commands.filter((c) => c.startsWith("LOGIN"))).toHaveLength(1);
+    expect(commands.some((c) => c.includes("DELETE"))).toBe(false);
+  });
+
   it("drops whole hits from the end to stay within the cap", async () => {
     const student = await mailbox();
     for (let n = 1; n <= 50; n++)
@@ -366,6 +457,94 @@ describe("email.read", () => {
     expect(read.body).toContain("> Alte Nachricht");
     expect(read.body).not.toContain("<p>");
     expect(hit!.snippet).toContain("hier [https://pa.uni.test/anmeldung]");
+  });
+
+  it("reads deeply nested HTML without stalling or failing", async () => {
+    const student = await mailbox();
+    const depth = 20_000;
+    await mail.seed(student, "INBOX", {
+      from: "angreifer@evil.test",
+      to: student.address,
+      subject: "Verschachtelt",
+      html: `<p>Oben</p>${"<b>".repeat(depth)}Tief${"</b>".repeat(depth)}`,
+    });
+    const [hit] = (await search(student, {})).hits;
+
+    const startedAt = Date.now();
+    const read = message(
+      await readOnce(student, "email.read", { messageId: hit!.id }),
+    );
+
+    expect(read.body).toContain("Oben");
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+  });
+
+  it("lists a named part without a disposition, and an attached mail as one attachment", async () => {
+    const student = await mailbox();
+    const inner = [
+      "From: lenz@uni.test",
+      "To: sekretariat@uni.test",
+      "Subject: Innen",
+      "MIME-Version: 1.0",
+      'Content-Type: multipart/mixed; boundary="innen"',
+      "",
+      "--innen",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "Innerer Text",
+      "--innen",
+      'Content-Type: application/pdf; name="innen.pdf"',
+      'Content-Disposition: attachment; filename="innen.pdf"',
+      "Content-Transfer-Encoding: base64",
+      "",
+      "JVBERi0xLjQ=",
+      "--innen--",
+      "",
+    ].join("\r\n");
+    await mail.seed(student, "INBOX", {
+      from: "sekretariat@uni.test",
+      to: student.address,
+      subject: "Weitergeleitet",
+      raw: [
+        "From: sekretariat@uni.test",
+        `To: ${student.address}`,
+        "Subject: Weitergeleitet",
+        "MIME-Version: 1.0",
+        'Content-Type: multipart/mixed; boundary="aussen"',
+        "",
+        "--aussen",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "Siehe unten.",
+        "--aussen",
+        'Content-Type: application/pdf; name="Plan.pdf"',
+        "Content-Transfer-Encoding: base64",
+        "",
+        "JVBERi0xLjQ=",
+        "--aussen",
+        "Content-Type: message/rfc822",
+        'Content-Disposition: attachment; filename="weiter.eml"',
+        "",
+        inner,
+        "--aussen--",
+        "",
+      ].join("\r\n"),
+    });
+    const [hit] = (await search(student, {})).hits;
+
+    const read = message(
+      await readOnce(student, "email.read", { messageId: hit!.id }),
+    );
+
+    expect(hit!.attachments).toEqual(["Plan.pdf", "weiter.eml"]);
+    expect(read.head.attachments.map(({ name, type }) => [name, type])).toEqual(
+      [
+        ["Plan.pdf", "application/pdf"],
+        ["weiter.eml", "message/rfc822"],
+      ],
+    );
+    expect(read.body.trim()).toBe("Siehe unten.");
+    expect(read.body).not.toContain("Innerer Text");
   });
 
   it("cuts a long body at the cap and says so", async () => {
@@ -487,7 +666,8 @@ describe("the mailbox afterwards", () => {
       ["INBOX", "Lehrstuhl"].map((folder) => mail.messages(student, folder)),
     );
 
-    const session = readsOf(student, ["INBOX", "Lehrstuhl"]);
+    const commands: string[] = [];
+    const session = readsOf(student, ["INBOX", "Lehrstuhl"], commands);
     for (const folder of ["INBOX", "Lehrstuhl"]) {
       const found = await session.read("email.search", { folder }, { signal });
       for (const hit of JSON.parse(unfenced(found).text) as Hit[])
@@ -504,36 +684,14 @@ describe("the mailbox afterwards", () => {
     expect(after).toEqual(before);
     for (const folder of after)
       for (const stored of folder) expect(stored.flags).not.toContain("\\Seen");
-  });
-});
-
-describe("email.search's definition", () => {
-  it("narrows the folder to an enum of the picked folders", () => {
-    const definition = {
-      description: "Searches.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          folder: { type: "string", description: "The folder to search." },
-          text: { type: "string" },
-        },
-      },
-    };
-
-    expect(
-      emailSearchDefinition(definition, ["INBOX", "Lehrstuhl"]).inputSchema,
-    ).toEqual({
-      type: "object",
-      properties: {
-        folder: {
-          type: "string",
-          enum: ["INBOX", "Lehrstuhl"],
-          description: "The folder to search.",
-        },
-        text: { type: "string" },
-      },
-    });
-    // The pinned definition stays as it was.
-    expect(definition.inputSchema.properties.folder).not.toHaveProperty("enum");
+    // Folders are only EXAMINEd, bodies only PEEKed, and nothing is stored, copied, moved or expunged.
+    const verbs = commands.map((c) =>
+      c.replace(/^UID /, "").split(" ")[0]!.toUpperCase(),
+    );
+    expect(verbs).toContain("EXAMINE");
+    for (const verb of ["SELECT", "STORE", "COPY", "MOVE", "EXPUNGE", "DELETE"])
+      expect(verbs).not.toContain(verb);
+    expect(commands.some((c) => c.includes("BODY.PEEK["))).toBe(true);
+    for (const command of commands) expect(command).not.toMatch(/BODY\[/i);
   });
 });

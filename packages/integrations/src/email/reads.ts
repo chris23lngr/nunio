@@ -4,16 +4,19 @@
  * `BODY.PEEK`, so nothing is marked read, moved or deleted. Everything a mail carries, headers and folder names
  * included, reaches the model fenced as `Untrusted` data; only nunio's own refusals are not.
  */
+import { setTimeout as sleep } from "node:timers/promises";
 import { convert } from "html-to-text";
 import type {
   FetchMessageObject,
   ImapFlow,
+  ImapFlowOptions,
   MessageAddressObject,
   MessageStructureObject,
   SearchObject,
 } from "imapflow";
 import type { ReadResult, ReadSession } from "../reads.js";
 import { READ_RESULT_MAX_CHARACTERS, shapeText } from "../shape.js";
+import { defaultFolder, readableFolders } from "./folders.js";
 import { imapClient, mailEndpoint } from "./mailbox.js";
 import type { MailServer } from "./providers.js";
 import type { Lookup } from "./servers.js";
@@ -32,8 +35,19 @@ const MAX_HITS = 50;
 const SNIPPET_CHARACTERS = 200;
 /** How much of a hit's text part nunio fetches for its snippet. */
 const SNIPPET_BYTES = 4_096;
-/** How much of a message's text part nunio fetches; HTML takes many bytes per character of text. */
-const BODY_BYTES = 1_000_000;
+/**
+ * How much of a message's text part nunio fetches: enough for the 20,000 characters the model sees, even as HTML, and
+ * little enough to keep converting hostile HTML short.
+ */
+const BODY_BYTES = 100_000;
+/** The most UIDs a search takes the dates of: the latest to arrive, among which the newest by date are. */
+const MAX_CANDIDATES = 1_000;
+/** A hit's subject, an address and an attachment name are cut at this many characters. */
+const MAX_FIELD = 300;
+/** A hit's address and attachment lists show this many, then how many more there are. */
+const MAX_LISTED = 10;
+/** How long closing waits for the server to answer LOGOUT before it drops the connection. */
+const LOGOUT_MS = 2_000;
 
 /** A failure that is nunio's own answer to the model, never retried. */
 class Refused extends Error {}
@@ -77,13 +91,23 @@ const addresses = (list: MessageAddressObject[] | undefined) =>
     name ? `${name} <${address ?? ""}>` : (address ?? ""),
   );
 
+/**
+ * Whether a part is an attachment: marked as one, named (a file name, or a name on a part that isn't text), or an
+ * attached mail.
+ */
 const isAttachment = (node: MessageStructureObject) =>
   node.disposition?.toLowerCase() === "attachment" ||
-  Boolean(node.dispositionParameters?.filename);
+  Boolean(node.dispositionParameters?.filename) ||
+  node.type === "message/rfc822" ||
+  (Boolean(node.parameters?.name) &&
+    !node.type.startsWith("text/") &&
+    !node.type.startsWith("multipart/"));
 
-/** Every leaf part of a message, depth first. */
+/** A message's parts, depth first: an attachment is one part, never opened, so an attached mail shows as one file. */
 function leaves(node: MessageStructureObject): MessageStructureObject[] {
-  return node.childNodes?.length ? node.childNodes.flatMap(leaves) : [node];
+  return node.childNodes?.length && !isAttachment(node)
+    ? node.childNodes.flatMap(leaves)
+    : [node];
 }
 
 /** The part a message's text comes from: its text/plain part, else its HTML; null if it has neither. */
@@ -151,15 +175,49 @@ function attachmentsOf(structure: MessageStructureObject | undefined) {
     });
 }
 
-/** HTML as text, with link URLs inline as plain text and quoted history kept. */
-const htmlToText = (html: string) =>
-  convert(html, {
-    wordwrap: false,
-    selectors: [
-      { selector: "a", options: { hideLinkHrefIfSameAsText: true } },
-      { selector: "img", format: "skip" },
-    ],
-  });
+/**
+ * HTML as text, with link URLs inline as plain text and quoted history kept; null if it can't be converted. It runs
+ * on the event loop, so its depth and breadth are bounded: past 64 levels the rest of a branch is left out.
+ */
+function htmlToText(html: string): string | null {
+  try {
+    return convert(html, {
+      wordwrap: false,
+      limits: { maxDepth: 64, maxChildNodes: 5_000 },
+      selectors: [
+        { selector: "a", options: { hideLinkHrefIfSameAsText: true } },
+        { selector: "img", format: "skip" },
+      ],
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** A field cut to `MAX_FIELD` characters. */
+const clamped = (value: string) =>
+  value.length > MAX_FIELD ? `${value.slice(0, MAX_FIELD)}…` : value;
+
+/** A list cut to its first `MAX_LISTED`, then how many more there are. */
+const listed = (values: string[]) =>
+  values.length > MAX_LISTED
+    ? [
+        ...values.slice(0, MAX_LISTED).map(clamped),
+        `+${values.length - MAX_LISTED} more`,
+      ]
+    : values.map(clamped);
+
+/** UIDs as an IMAP sequence set, runs packed into ranges, such as `1:30,42`. */
+export function packUids(uids: readonly number[]): string {
+  const sorted = [...uids].sort((a, b) => a - b);
+  const runs: string[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const start = sorted[i]!;
+    while (sorted[i + 1] === sorted[i]! + 1) i++;
+    runs.push(start === sorted[i] ? `${start}` : `${start}:${sorted[i]}`);
+  }
+  return runs.join(",");
+}
 
 /** Parses a `YYYY-MM-DD` argument; undefined if absent. */
 function dateArgument(value: unknown, name: string) {
@@ -172,31 +230,14 @@ function dateArgument(value: unknown, name: string) {
   return date;
 }
 
-const optionalString = (value: unknown) =>
-  typeof value === "string" && value.trim() !== "" ? value : undefined;
-
-/**
- * `email.search`'s pinned definition for a Connection: its `folder` narrowed to an enum of the picked folders, so the
- * model can name no other (#263).
- */
-export function emailSearchDefinition(
-  definition: { description: string; inputSchema: Record<string, unknown> },
-  folders: string[],
-) {
-  const properties = (definition.inputSchema.properties ?? {}) as Record<
-    string,
-    Record<string, unknown>
-  >;
-  return {
-    ...definition,
-    inputSchema: {
-      ...definition.inputSchema,
-      properties: {
-        ...properties,
-        folder: { ...properties.folder, enum: folders },
-      },
-    },
-  };
+/** A search string argument; undefined if absent or blank. One with a line break or NUL is refused. */
+function searchString(value: unknown, name: string) {
+  if (typeof value !== "string" || value.trim() === "") return undefined;
+  if (/[\r\n\0]/.test(value))
+    throw new Refused(
+      `Refused: ${name} must be on one line, with no line breaks.`,
+    );
+  return value;
 }
 
 /** Whether the server answered a command with NO or BAD: its answer, like a tool error, which no retry changes. */
@@ -222,11 +263,14 @@ export function openEmailReads(
     fakes,
     lookup,
     timeoutMs,
+    logger,
   }: {
     fakes: boolean;
     lookup?: Lookup;
     /** How long one read may take, opening the client included (`READ_TIMEOUT_MS`). */
     timeoutMs: number;
+    /** Where the client logs, every command it sends included; a test seam. */
+    logger?: ImapFlowOptions["logger"];
   },
 ): ReadSession {
   type Opened = Promise<{ client: ImapFlow; folders: string[] }>;
@@ -238,11 +282,12 @@ export function openEmailReads(
       const readable = await mailbox();
       if (!readable)
         throw new Refused("This Connection can't be read right now.");
-      const { username, password, imap, folders } = readable;
+      const { username, password, imap } = readable;
+      const folders = readableFolders(readable.folders);
       const endpoint = await mailEndpoint("imap", imap, { fakes, lookup });
       if ("ok" in endpoint)
         throw new Refused("This Connection can't be read right now.");
-      const client = imapClient(username, password, endpoint);
+      const client = imapClient(username, password, endpoint, logger);
       await client.connect();
       return { client, folders };
     })().catch((error: unknown) => {
@@ -283,7 +328,7 @@ export function openEmailReads(
     uid: number,
     structure: MessageStructureObject | undefined,
     maxBytes: number,
-  ) {
+  ): Promise<string | null> {
     const part = textPart(structure);
     if (!part) return "";
     const fetched = await client.fetchOne(
@@ -308,9 +353,7 @@ export function openEmailReads(
   ): Promise<string> {
     const folder =
       args.folder === undefined
-        ? folders.includes("INBOX")
-          ? "INBOX"
-          : folders[0]
+        ? defaultFolder(folders)
         : folders.find((picked) => picked === args.folder);
     if (folder === undefined)
       throw new Refused(
@@ -324,8 +367,8 @@ export function openEmailReads(
       ),
     );
     const query: SearchObject = {
-      from: optionalString(args.sender),
-      text: optionalString(args.text),
+      from: searchString(args.sender, "sender"),
+      text: searchString(args.text, "text"),
       since: dateArgument(args.since, "since"),
       before: dateArgument(args.before, "before"),
       seen: args.unread === true ? false : undefined,
@@ -340,18 +383,21 @@ export function openEmailReads(
       const filters = Object.fromEntries(
         Object.entries(query).filter(([, value]) => value !== undefined),
       );
-      const found =
-        (await client.search(
-          Object.keys(filters).length ? filters : { all: true },
-          { uid: true },
-        )) || [];
-      // Newest by the date the mailbox received them: only the dates of every hit, then the rest of the newest.
+      const found = await client.search(
+        Object.keys(filters).length ? filters : { all: true },
+        { uid: true },
+      );
+      // imapflow answers a SEARCH the server refused (NO, BAD, BADCHARSET) with false.
+      if (!found) throw new Refused("The mailbox refused the search.");
+      // Newest by the date the mailbox received them. Mail gets a higher UID as it arrives, so the newest by date are
+      // among the latest to arrive; only those candidates' dates are fetched, as a packed set.
+      const candidates = found.sort((a, b) => b - a).slice(0, MAX_CANDIDATES);
       const time = (m: FetchMessageObject) =>
         new Date(m.internalDate ?? 0).getTime();
       const newest = (
-        found.length
+        candidates.length
           ? await client.fetchAll(
-              found.join(","),
+              packUids(candidates),
               { uid: true, internalDate: true },
               { uid: true },
             )
@@ -361,7 +407,7 @@ export function openEmailReads(
         .slice(0, limit);
       const fetched: FetchMessageObject[] = newest.length
         ? await client.fetchAll(
-            newest.map((m) => m.uid).join(","),
+            packUids(newest.map((m) => m.uid)),
             {
               uid: true,
               flags: true,
@@ -381,19 +427,23 @@ export function openEmailReads(
           m.bodyStructure,
           SNIPPET_BYTES,
         );
+        // Every field is bounded, so no one hit can fill the cap alone.
         hits.push({
           id: encodeId(folder, uidValidity, m.uid),
-          from: addresses(m.envelope?.from),
-          to: addresses(m.envelope?.to),
-          cc: addresses(m.envelope?.cc),
+          from: listed(addresses(m.envelope?.from)),
+          to: listed(addresses(m.envelope?.to)),
+          cc: listed(addresses(m.envelope?.cc)),
           date: new Date(m.envelope?.date ?? m.internalDate ?? 0).toISOString(),
-          subject: m.envelope?.subject ?? "",
+          subject: clamped(m.envelope?.subject ?? ""),
           unread: !m.flags?.has("\\Seen"),
-          snippet: text
+          // A mail whose HTML can't be converted has no snippet.
+          snippet: (text ?? "")
             .replace(/\s+/g, " ")
             .trim()
             .slice(0, SNIPPET_CHARACTERS),
-          attachments: attachmentsOf(m.bodyStructure).map((a) => a.name),
+          attachments: listed(
+            attachmentsOf(m.bodyStructure).map((a) => a.name),
+          ),
         });
       }
       // The cap drops whole hits from the end, never part of one.
@@ -431,18 +481,26 @@ export function openEmailReads(
         { uid: true },
       );
       if (!m) throw messageNotFound();
+      const attachments = attachmentsOf(m.bodyStructure);
+      // Bounded like a hit's fields, so the body always has room.
       const head = {
         id: args.messageId,
         folder: id.folder,
-        from: addresses(m.envelope?.from),
-        to: addresses(m.envelope?.to),
-        cc: addresses(m.envelope?.cc),
+        from: listed(addresses(m.envelope?.from)),
+        to: listed(addresses(m.envelope?.to)),
+        cc: listed(addresses(m.envelope?.cc)),
         date: m.envelope?.date ? new Date(m.envelope.date).toISOString() : null,
-        subject: m.envelope?.subject ?? "",
+        subject: clamped(m.envelope?.subject ?? ""),
         unread: !m.flags?.has("\\Seen"),
-        attachments: attachmentsOf(m.bodyStructure),
+        attachments: attachments
+          .slice(0, MAX_LISTED)
+          .map((a) => ({ ...a, name: clamped(a.name) })),
+        ...(attachments.length > MAX_LISTED
+          ? { moreAttachments: attachments.length - MAX_LISTED }
+          : {}),
       };
       const body = await textOf(client, m.uid, m.bodyStructure, BODY_BYTES);
+      if (body === null) throw new Refused("This mail's text can't be shown.");
       return shapeText(`${JSON.stringify(head)}\n\n${body}`);
     } finally {
       lock.release();
@@ -506,7 +564,14 @@ export function openEmailReads(
     async close() {
       const closing = opened;
       opened = undefined;
-      await closing?.then(({ client }) => client.logout()).catch(() => {});
+      // A server that doesn't answer LOGOUT soon is dropped, so it can't hold up the end of a turn.
+      await closing
+        ?.then(async ({ client }) => {
+          const timer = sleep(LOGOUT_MS, undefined, { ref: false });
+          await Promise.race([client.logout().catch(() => {}), timer]);
+          client.close();
+        })
+        .catch(() => {});
     },
   };
 }
