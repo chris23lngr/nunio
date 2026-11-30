@@ -554,12 +554,24 @@ export function createChats({
       stepMs: stepTimeoutMs,
     }),
   ) {
-    const [history, timeZone, { readable, writable, unavailable }] =
-      await Promise.all([
-        earlier(p, chatId),
-        plan.timeZone(p),
-        connectionTools(p, chatId),
-      ]);
+    const [
+      history,
+      timeZone,
+      { readable, writable, unavailable },
+      earlierReads,
+    ] = await Promise.all([
+      earlier(p, chatId),
+      plan.timeZone(p),
+      connectionTools(p, chatId),
+      // Read in earlier turns: taint lasts for the rest of the Chat.
+      withOwner(db, p, (tx) =>
+        tx.chatConnectionRead.findMany({
+          where: { chatId },
+          orderBy: { connectionId: "asc" },
+          select: { connectionId: true },
+        }),
+      ),
+    ]);
     if (!history) return null;
     const dated = chatContext(clock.now(), timeZone, history.courses);
     // A selected Connection that Needs reconnection offers no tools, and the model is told so.
@@ -567,6 +579,8 @@ export function createChats({
       ? { ...dated, text: `${dated.text}\n${unavailableLine(unavailable)}` }
       : dated;
     const turn = createTurn();
+    for (const { connectionId } of earlierReads)
+      turn.connectionsRead.add(connectionId);
     const started: { current?: ArtifactStart; claimed?: boolean } = {};
     const reads = integrationReadTools(turn, integrations, p, readable);
     const tools = {
@@ -680,6 +694,8 @@ export function createChats({
       closeReads: reads.close,
       dispatched: writes.dispatched,
       performed: writes.performed,
+      /** The Connections earlier turns read, already saved for the Chat. */
+      readEarlier: new Set(earlierReads.map((row) => row.connectionId)),
     };
   }
   /** The saved answers of a Chat, newest first, with their parts opened. */
@@ -1110,6 +1126,7 @@ export function createChats({
         closeReads,
         dispatched,
         performed,
+        readEarlier,
       } = setUp;
       const messages: ModelMessage[] = [
         ...history.turns.flatMap((turn): ModelMessage[] => [
@@ -1289,6 +1306,14 @@ export function createChats({
           },
         });
         await recordLastActivity(tx, chatId, createdAt);
+        // Saved with the answer that holds what was read, for every later turn. Only this turn's reads: the answer is
+        // sealed under their Connections, so each is still there, while an earlier one may be Disconnected meanwhile.
+        await tx.chatConnectionRead.createMany({
+          data: [...turn.connectionsRead]
+            .filter((connectionId) => !readEarlier.has(connectionId))
+            .map((connectionId) => ({ chatId, connectionId, studentId })),
+          skipDuplicates: true,
+        });
         return tx.chatMessage.create({
           data: {
             id,
@@ -1327,6 +1352,9 @@ export function createChats({
           .perform(p, {
             key,
             intent: intentOf(proposal),
+            ...(proposal.kind === "integration.call" && {
+              connectionsRead: proposal.connectionsRead,
+            }),
           })
           .catch((error: unknown) =>
             console.error(

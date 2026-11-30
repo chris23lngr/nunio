@@ -135,6 +135,11 @@ export interface Snapshot<K extends Kind = Kind> {
   grantedWrites?: number;
   /** For a Chat's Integration Action, whether another write of its turn is Unconfirmed. */
   turnUnconfirmed?: boolean;
+  /**
+   * For an Integration Action, every Connection the Chat read so far: directly, or through a record that lists it
+   * (ADR-0026). Any other than the Action's own suspends its Grant (taint).
+   */
+  connectionsRead?: readonly string[];
 }
 
 export type Decision =
@@ -144,7 +149,11 @@ export type Decision =
       /** Preferences it breaks on Immer erlaubt, noted on the Action. */
       brokenPreferences?: BrokenPreference[];
     }
-  | { outcome: "await_approval" }
+  | {
+      outcome: "await_approval";
+      /** For an Integration write its Grant would have covered: the other Connections read that made it ask. */
+      taintedBy?: string[];
+    }
   | { outcome: "refuse"; reason: Refusal };
 
 const refuse = (reason: Refusal): Decision => ({ outcome: "refuse", reason });
@@ -192,9 +201,10 @@ export const isGrantableTool = (tool: { class: string; chatOnly: boolean }) =>
  * An Integration Action (#280): never for a Paused or Ended Agent or a Run that ended, only on a Connected Connection,
  * only for a write tool nunio offers now under the pin the call was made under (#262), never a Chat-only one in a
  * Run; then on a matching Approval, or in a Chat on the Connection's Grant while the turn has granted writes left, or
- * it asks. A write asked before the Grant keeps waiting for its Approval (#260). A tool reclassified since still
- * honours a matching Approval; one re-reviewed under a new pin no longer matches it, since the fingerprint holds the
- * current pin. A Run's Grants, caps, per-Agent tool on/off and taint come with their own tickets.
+ * it asks. A Grant doesn't apply once the Chat read any other Connection (taint, ADR-0026): the write asks, naming
+ * them. A write asked before the Grant keeps waiting for its Approval (#260). A tool reclassified since still honours a
+ * matching Approval; one re-reviewed under a new pin no longer matches it, since the fingerprint holds the current
+ * pin. A Run's Grants, caps, per-Agent tool on/off and taint come with their own tickets.
  */
 function decideIntegration(s: Snapshot<"integration.call">): Decision {
   const { agent } = s;
@@ -217,12 +227,13 @@ function decideIntegration(s: Snapshot<"integration.call">): Decision {
   const approved = answered(s);
   if (approved || s.approval) return approved ?? { outcome: "await_approval" };
   const grant = s.connectionGrant;
-  if (
-    grant &&
-    !s.inRun &&
-    isGrantableTool(tool) &&
-    (s.grantedWrites ?? maxGrantedWrites) < maxGrantedWrites
-  )
+  if (!grant || s.inRun || !isGrantableTool(tool))
+    return { outcome: "await_approval" };
+  const taintedBy = (s.connectionsRead ?? []).filter(
+    (id) => id !== s.intent.args.connectionId,
+  );
+  if (taintedBy.length) return { outcome: "await_approval", taintedBy };
+  if ((s.grantedWrites ?? maxGrantedWrites) < maxGrantedWrites)
     return { outcome: "dispatch", authority: { grantId: grant.id } };
   return { outcome: "await_approval" };
 }

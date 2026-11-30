@@ -10,6 +10,7 @@ import type {
   Deny,
   Executors,
   HistoryQuery,
+  PerformRequest,
   PlanRules,
   Resolve,
 } from "./gate.js";
@@ -57,17 +58,14 @@ export interface HeldReservation {
 
 export interface Delegation {
   /** Takes one Action exactly once per key, on a Grant or the student's Approval, rechecked at dispatch. */
-  perform(
-    p: Principal,
-    req: { key: string; intent: ActionIntent },
-  ): Promise<ActionOutcome>;
+  perform(p: Principal, req: PerformRequest): Promise<ActionOutcome>;
   /**
    * Performs an Integration Action only on its Connection's Grant; when the gate would ask or refuse instead, nothing
    * is recorded and it answers null.
    */
   performGranted(
     p: Principal,
-    req: { key: string; intent: ActionIntent },
+    req: PerformRequest,
   ): Promise<ActionOutcome | null>;
   /** The student's answer to a request for Approval, or their resolution of an Unconfirmed Action. Never dispatches. */
   decide(

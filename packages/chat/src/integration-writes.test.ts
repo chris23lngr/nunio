@@ -34,13 +34,22 @@ function stepping(writesUntil?: AbortSignal) {
 /** The gate, answering `outcome` for a write its Grant covers and null for any other; with the keys it was offered. */
 function gate(outcome: ActionOutcome | null, stops = stepping()) {
   const offered: string[] = [];
+  const read: (readonly string[] | undefined)[] = [];
   return {
     offered,
+    read,
     granted: {
       p,
       delegation: {
-        performGranted: async (_: Principal, { key }: { key: string }) => {
+        performGranted: async (
+          _: Principal,
+          {
+            key,
+            connectionsRead,
+          }: { key: string; connectionsRead?: readonly string[] },
+        ) => {
           offered.push(key);
+          read.push(connectionsRead);
           return outcome;
         },
       },
@@ -94,6 +103,7 @@ describe("the write tools of a Chat's Connections", () => {
         },
       },
       notes: [],
+      connectionsRead: [],
     });
     // The answer holds what would be written, so it is sealed under the Connection's key.
     expect([...turn.connections]).toEqual(["connection-1"]);
@@ -143,6 +153,37 @@ describe("the write tools of a Chat's Connections", () => {
     expect(told).toContain('"Seite anlegen" in Testnotizen without asking');
     expect(told).toContain("Angelegt.");
     expect([...turn.connections]).toEqual(["connection-1"]);
+  });
+
+  it("offers a write with every Connection the Chat read so far, and asks it later with the same ones", async () => {
+    const turn = createTurn();
+    turn.connectionsRead.add("connection-mail");
+    const proposals = new Map<string, Proposal>();
+    const { read, granted } = gate(null);
+    const { toolApproval } = integrationWriteTools(
+      turn,
+      proposals,
+      [createPage],
+      {},
+      granted,
+    );
+
+    await toolApproval.testnotizen__notes_create_page!(
+      { title: "Woche 3" },
+      { toolCallId: "call-1" },
+    );
+    // A read later in the turn didn't come before this write.
+    turn.connectionsRead.add("connection-later");
+
+    expect(read).toEqual([["connection-mail"]]);
+    expect(proposals.get("call-1")).toMatchObject({
+      connectionsRead: ["connection-mail"],
+    });
+    // Writing reads nothing: it never taints the Chat's other Connections.
+    expect([...turn.connectionsRead]).toEqual([
+      "connection-mail",
+      "connection-later",
+    ]);
   });
 
   it("names a write apart from a read tool whose name sanitises alike", () => {

@@ -169,6 +169,7 @@ const write = (
     status: "awaiting_approval",
     decision: null,
     arguments: null,
+    taintedBy: [],
     ...action,
   },
 });
