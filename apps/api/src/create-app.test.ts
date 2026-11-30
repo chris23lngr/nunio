@@ -15693,23 +15693,64 @@ describe("a Chat reading through its Connections (#291)", () => {
       }
     });
 
-    it("keeps a withheld tool's Grant stored without effect, and drops a removed tool, ending the Grant of the student whose listing found it gone", async () => {
-      const before = callsTo("notes.create_page");
-      const chat = await readingChat("lea-drift-removed");
-      const other = await readingChat("lea-drift-removed-other");
-      await grantCreatePage(chat.headers, chat.connectionId);
-      const otherGrant = await grantCreatePage(
-        other.headers,
-        other.connectionId,
+    /** Offers notes.create_page to the gate on the student's Grant, as a Chat's write does: null when it would ask. */
+    async function grantedWrite(chat: {
+      cookie: string;
+      connectionId: string;
+    }) {
+      return delegation.performGranted(
+        principal.fromSession({ studentId: await studentId(chat.cookie) }),
+        {
+          key: `drift-${randomUUID()}`,
+          intent: {
+            kind: "integration.call",
+            integrationKey: "testnotizen",
+            connectionId: chat.connectionId,
+            toolName: "notes.create_page",
+            pinHash: (await toolRow()).definitionHash,
+            arguments: page,
+          },
+        },
       );
-      fake.removeTool("notes.create_page");
+    }
+
+    it("keeps a changed tool's Grants stored, without effect while it is withheld", async () => {
+      const before = callsTo("notes.create_page");
+      const chat = await readingChat("lea-drift-changed-grant");
+      const grant = await grantCreatePage(chat.headers, chat.connectionId);
+      fake.setTool({ ...createPage, description: "Creates a public page." });
 
       try {
         await readOnce(chat);
 
         expect(
+          await admin.grant.findUnique({ where: { id: grant } }),
+        ).not.toBeNull();
+        expect(await grantedWrite(chat)).toBeNull();
+        expect(callsTo("notes.create_page")).toBe(before);
+      } finally {
+        await reviewed();
+        await admin.integrationToolObservation.deleteMany({});
+      }
+    });
+
+    it("drops a tool the service removed, ending its Grants for every student", async () => {
+      const before = callsTo("notes.create_page");
+      const chat = await readingChat("lea-drift-removed");
+      const other = await readingChat("lea-drift-removed-other");
+      await grantCreatePage(chat.headers, chat.connectionId);
+      await grantCreatePage(other.headers, other.connectionId);
+      fake.removeTool("notes.create_page");
+
+      try {
+        await readOnce(chat);
+
+        // The other student's Grant ends too, though only this student's listing found the tool gone.
+        expect(
           await admin.grant.findMany({
-            where: { connectionId: chat.connectionId },
+            where: {
+              connectionId: { in: [chat.connectionId, other.connectionId] },
+            },
           }),
         ).toEqual([]);
         expect((await toolRow()).withheldAt).toEqual(expect.any(Date));
@@ -15724,26 +15765,10 @@ describe("a Chat reading through its Connections (#291)", () => {
             definitionHash: null,
           }),
         ]);
-        // The other student's Grant stays until their own listing finds the tool gone, and takes no write meanwhile.
-        expect(
-          await admin.grant.findUnique({ where: { id: otherGrant } }),
-        ).not.toBeNull();
-        expect(
-          await delegation.performGranted(
-            principal.fromSession({ studentId: await studentId(other.cookie) }),
-            {
-              key: `drift-${randomUUID()}`,
-              intent: {
-                kind: "integration.call",
-                integrationKey: "testnotizen",
-                connectionId: other.connectionId,
-                toolName: "notes.create_page",
-                pinHash: (await toolRow()).definitionHash,
-                arguments: page,
-              },
-            },
-          ),
-        ).toBeNull();
+        await askInChat(other.headers, other.chatId, "Lege eine Seite an.");
+        expect(offeredTools.at(-1)).not.toContain(
+          "testnotizen__notes_create_page",
+        );
         expect(callsTo("notes.create_page")).toBe(before);
       } finally {
         await reviewed();

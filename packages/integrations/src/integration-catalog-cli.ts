@@ -12,7 +12,7 @@ import type {
 } from "@ai-sdk/mcp";
 import { auth } from "@ai-sdk/mcp";
 import { createPool, createPrismaClient } from "@nunio/db";
-import { definitionOf } from "./drift.js";
+import { compareWithPins, definitionOf } from "./drift.js";
 import { integrationFakes } from "./fakes.js";
 import { issuerOf, oauthFetch } from "./oauth.js";
 import { definitionHash } from "./pin.js";
@@ -162,32 +162,32 @@ try {
     const listed = await listedTools(client, { signal, until }).finally(() =>
       client.close(),
     );
+    // Against the pins as reviewed, withheld or not: what a review migration would change.
+    const { drift } = compareWithPins(
+      integration.tools.map((pin) => ({ ...pin, withheld: false })),
+      listed,
+    );
     for (const tool of listed.sort((a, b) => a.name.localeCompare(b.name))) {
       const definition = definitionOf(tool);
-      const hash = definitionHash(definition);
-      const pin = integration.tools.find((t) => t.name === tool.name);
       console.log(
         JSON.stringify({
           name: tool.name,
-          status: !pin
-            ? "new"
-            : pin.definitionHash === hash
-              ? "pinned"
-              : "changed",
-          definitionHash: hash,
+          status: drift.find((d) => d.name === tool.name)?.change ?? "pinned",
+          definitionHash: definitionHash(definition),
           definition,
           // The server's own hints, only for the review; nunio's class decides.
           ...("annotations" in tool && { annotations: tool.annotations }),
         }),
       );
     }
-    for (const pin of integration.tools)
-      if (!listed.some((tool) => tool.name === pin.name))
+    for (const d of drift)
+      if (d.change === "removed")
         console.log(
           JSON.stringify({
-            name: pin.name,
+            name: d.name,
             status: "removed",
-            pinnedHash: pin.definitionHash,
+            pinnedHash: integration.tools.find((t) => t.name === d.name)!
+              .definitionHash,
           }),
         );
   } else if (command === "drift" && args.length === 0) {

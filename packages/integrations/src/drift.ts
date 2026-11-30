@@ -1,7 +1,8 @@
 /**
- * Drift (#262, #295): each time nunio lists a catalog server's tools, it compares them with the pins. A new tool or a
- * changed definition is withheld, and a removed tool drops out with its Grant ending, until staff review it with a
- * migration. What the server listed is recorded in `integration_tool_observation`, and an error-level log alerts staff.
+ * Drift (#262, #295): each time nunio lists a catalog server's tools, it compares them with the pins. A new tool has no
+ * row, so it is never offered. A pinned tool whose definition changed, or that the server dropped, is withheld until
+ * staff review it with a migration, and a dropped one's Grants end. What the server listed is recorded in
+ * `integration_tool_observation`, and an error-level log alerts staff.
  */
 import type { Transaction } from "@nunio/delegation";
 import type { ToolDefinition } from "./pin.js";
@@ -76,16 +77,13 @@ export function compareWithPins(
 }
 
 /**
- * Lists the server's tools against the Integration's pins, in the student's owner context: records each drift,
- * withholds a changed or removed pinned tool, and ends the Connection's Grant on a removed one. Returns the tools
- * nunio offers of the listing. Staff are alerted of a drift seen for the first time, by tool name only.
+ * Checks the server's listing against the Integration's pins: records each drift, withholds a changed or removed
+ * pinned tool for every student, and ends a removed one's Grants for every student. Returns the tools nunio offers of
+ * the listing. Staff are alerted of a drift seen for the first time, by tool name only.
  */
 export async function checkTools(
   tx: Transaction,
-  {
-    integrationKey,
-    connectionId,
-  }: { integrationKey: string; connectionId: string },
+  integrationKey: string,
   listed: readonly ListedTool[],
 ): Promise<Set<string>> {
   const rows = await tx.integrationTool.findMany({
@@ -109,16 +107,17 @@ export async function checkTools(
       VALUES (gen_random_uuid(), ${integrationKey}, ${d.name}, ${d.definitionHash}, ${definition}::jsonb)
       ON CONFLICT ("integrationKey", "toolName", "definitionHash") DO UPDATE SET "lastSeenAt" = CURRENT_TIMESTAMP
       RETURNING (xmax = 0) AS "inserted"`;
-    const withheld =
-      d.change !== "new" &&
-      (await tx.integrationTool.updateMany({
+    let withheld = false;
+    if (d.change !== "new") {
+      const { count } = await tx.integrationTool.updateMany({
         where: { integrationKey, name: d.name, withheldAt: null },
         data: { withheldAt: new Date() },
-      }));
+      });
+      withheld = count > 0;
+    }
     if (d.change === "removed")
-      await tx.grant.deleteMany({ where: { connectionId, toolName: d.name } });
-    if (inserted || (withheld && withheld.count > 0))
-      alerts.push({ tool: d.name, change: d.change });
+      await tx.$executeRaw`SELECT "end_tool_grants"(${integrationKey}, ${d.name})`;
+    if (inserted || withheld) alerts.push({ tool: d.name, change: d.change });
   }
   if (alerts.length)
     console.error(

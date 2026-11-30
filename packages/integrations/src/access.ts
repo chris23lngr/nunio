@@ -503,11 +503,7 @@ export function connectionAccess(
           select: { integrationKey: true },
         });
         if (!row) throw new Unavailable();
-        return checkTools(
-          tx,
-          { integrationKey: row.integrationKey, connectionId },
-          listed,
-        );
+        return checkTools(tx, row.integrationKey, listed);
       }),
     async refused(cause, used) {
       const credential = sealedOf.get(used);

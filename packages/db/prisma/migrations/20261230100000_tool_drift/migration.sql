@@ -28,13 +28,22 @@ ALTER TABLE "integration_tool_observation" ADD CONSTRAINT "integration_tool_obse
 GRANT SELECT, INSERT ON "integration_tool_observation" TO nunio_runtime;
 GRANT UPDATE ("lastSeenAt") ON "integration_tool_observation" TO nunio_runtime;
 
--- A review migration that reclassifies a tool away from `write` ends its Grants (#280): only a plain write is
--- grantable. It runs as the migration role, across every student's Connections.
+-- Ends every student's Grants on an Integration's tool (#280): when a listing finds the server dropped it, and when a
+-- review migration reclassifies it away from `write`, the only grantable class. It spans students, like the other
+-- SECURITY DEFINER functions, so the runtime can end them from one student's listing.
+CREATE FUNCTION "end_tool_grants"("integrationKey" TEXT, "toolName" TEXT) RETURNS void
+  LANGUAGE sql SECURITY DEFINER SET search_path = public
+  AS $$
+    DELETE FROM "grant" g USING "connection" c
+    WHERE g."connectionId" = c."id" AND c."integrationKey" = $1 AND g."toolName" = $2
+  $$;
+REVOKE ALL ON FUNCTION "end_tool_grants"(TEXT, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION "end_tool_grants"(TEXT, TEXT) TO nunio_runtime;
+
 CREATE FUNCTION "end_reclassified_grants"() RETURNS trigger
   LANGUAGE plpgsql AS $$
 BEGIN
-  DELETE FROM "grant" g USING "connection" c
-  WHERE g."connectionId" = c."id" AND c."integrationKey" = NEW."integrationKey" AND g."toolName" = NEW."name";
+  PERFORM "end_tool_grants"(NEW."integrationKey", NEW."name");
   RETURN NULL;
 END;
 $$;
