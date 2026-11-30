@@ -1349,6 +1349,87 @@ describe("Integration Actions", () => {
     expect(performed).toEqual([createPage(c)]);
   });
 
+  it("asks instead of acting on a Grant once the Chat read another Connection, and the Approval names it", async () => {
+    const s = await student();
+    const c = await connection(s);
+    const mail = await connection(s);
+    await grant(s, c);
+    const { executor, performed } = fakeIntegration();
+    const g = integrationGate(executor, fakeActionArgs().actionArgs);
+    const key = `chat-9:message-4:${randomUUID()}`;
+    const connectionsRead = [mail.connectionId, c.connectionId];
+
+    // Offered as granted, a tainted write records nothing, as a turn then asks it once its answer is saved.
+    const granted = await g.performGranted(s.p, {
+      key,
+      intent: createPage(c),
+      connectionsRead,
+    });
+    expect(granted).toBeNull();
+    expect(await admin.action.count({ where: { key } })).toBe(0);
+
+    const asking = await g.perform(s.p, {
+      key,
+      intent: createPage(c),
+      connectionsRead,
+    });
+    const [record] = await g.history(s.p, { keys: [key] });
+
+    expect(asking.status).toBe("awaiting_approval");
+    expect(performed).toEqual([]);
+    expect(record?.approval?.taintedBy).toEqual([
+      {
+        connectionId: mail.connectionId,
+        integration: { key: mail.integrationKey, name: "Testnotizen" },
+      },
+    ]);
+  });
+
+  it("still names a Connection Disconnected before the write was asked", async () => {
+    const s = await student();
+    const c = await connection(s);
+    await grant(s, c);
+    const g = integrationGate(
+      fakeIntegration().executor,
+      fakeActionArgs().actionArgs,
+    );
+    const key = `chat-9:message-6:${randomUUID()}`;
+    const gone = randomUUID();
+
+    await g.perform(s.p, {
+      key,
+      intent: createPage(c),
+      connectionsRead: [gone],
+    });
+    const [record] = await g.history(s.p, { keys: [key] });
+
+    expect(record?.status).toBe("awaiting_approval");
+    expect(record?.approval?.taintedBy).toEqual([
+      { connectionId: gone, integration: null },
+    ]);
+  });
+
+  it("names no taint on a write its Connection holds no Grant for", async () => {
+    const s = await student();
+    const c = await connection(s);
+    const mail = await connection(s);
+    const g = integrationGate(
+      fakeIntegration().executor,
+      fakeActionArgs().actionArgs,
+    );
+    const key = `chat-9:message-5:${randomUUID()}`;
+
+    await g.perform(s.p, {
+      key,
+      intent: createPage(c),
+      connectionsRead: [mail.connectionId],
+    });
+    const [record] = await g.history(s.p, { keys: [key] });
+
+    expect(record?.status).toBe("awaiting_approval");
+    expect(record?.approval?.taintedBy).toBeNull();
+  });
+
   it("grants nothing from a card whose tool was re-reviewed under a new pin, and decides nothing", async () => {
     const s = await student();
     const c = await connection(s);
