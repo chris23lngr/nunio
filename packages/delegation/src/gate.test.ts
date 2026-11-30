@@ -16,6 +16,7 @@ import type {
   ActionArgs,
   ActionIntent,
   ActionOutcome,
+  ActionRecord,
   Delegation,
   Executor,
   PlanRules,
@@ -1317,6 +1318,47 @@ describe("Integration Actions", () => {
       where: { id: asking.actionId },
     });
     expect(JSON.stringify(done)).not.toContain("Seite angelegt");
+  });
+
+  it("refuses a Chat turn's later writes once one of its writes is Unconfirmed, and no other turn's (ADR-0028)", async () => {
+    const s = await student();
+    const c = await connection(s);
+    let calls = 0;
+    const { executor } = fakeIntegration(async () =>
+      ++calls === 1 ? { status: "ambiguous" } : { status: "done", effect: {} },
+    );
+    const g = integrationGate(executor, fakeActionArgs().actionArgs);
+    const turn = `chat-9:${randomUUID()}:`;
+    const approvedAs = async (key: string) => {
+      const asking = (await g.perform(s.p, {
+        key,
+        intent: createPage(c),
+      })) as Extract<ActionOutcome, { status: "awaiting_approval" }>;
+      return g.decide(s.p, {
+        kind: "approve",
+        actionId: asking.actionId,
+        fingerprint: asking.fingerprint,
+      });
+    };
+    const first = await approvedAs(`${turn}0`);
+    const second = await approvedAs(`${turn}1`);
+    const elsewhere = await approvedAs(`chat-9:${randomUUID()}:0`);
+    const performed = (record: ActionRecord) =>
+      g
+        .intentOf(s.p, record)
+        .then((intent) => g.perform(s.p, { key: record.key, intent: intent! }));
+
+    expect(await performed(first)).toMatchObject({ status: "unconfirmed" });
+    expect(await performed(second)).toMatchObject({
+      status: "refused",
+      reason: "unconfirmed",
+    });
+    // A granted call is refused as well, and recorded, so its turn can tell the model.
+    expect(
+      await g.performGranted(s.p, { key: `${turn}2`, intent: createPage(c) }),
+    ).toMatchObject({ status: "refused", reason: "unconfirmed" });
+    expect(await performed(elsewhere)).toMatchObject({ status: "done" });
+    expect(calls).toBe(2);
   });
 
   /** Sets the tool to Immer erlaubt: a Grant held by the Connection. */

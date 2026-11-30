@@ -255,6 +255,61 @@ test("an Intervention about a Task Action names the Task, not a block", async ()
   ).toBeTruthy();
 });
 
+test("an Intervention about a Chat's Integration write names it and leads to that Chat to resolve it", async () => {
+  const write = (id: string, kind: string) => ({
+    ...expired,
+    id,
+    kind,
+    title: "Seite anlegen",
+    course: null,
+    action: null,
+    write: {
+      integration: {
+        key: "testnotizen",
+        name: "Testnotizen",
+        logo: "/integrations/testnotizen.svg",
+      },
+      tool: {
+        name: "notes.create_page",
+        label: "Seite anlegen",
+        headlineArgument: "title",
+      },
+      chatId: "chat-7",
+    },
+  });
+  api.route("GET", "/api/me/inbox", () =>
+    Response.json({
+      interventions: [
+        write("5c1e0a4e-0000-4000-8000-000000000004", "unconfirmed"),
+        write("5c1e0a4e-0000-4000-8000-000000000005", "approval_expired"),
+      ],
+      notices: [],
+      briefings: [],
+    }),
+  );
+  renderInbox();
+
+  const open = await openPanel();
+  const unconfirmed = within(open).getByRole("article", {
+    name: "nunio konnte nicht bestätigen: „Seite anlegen“ in Testnotizen",
+  });
+  within(unconfirmed).getByText("Prüfe in Testnotizen, ob das passiert ist.");
+  expect(
+    within(unconfirmed)
+      .getByRole("link", { name: "Im Chat klären" })
+      .getAttribute("href"),
+  ).toBe("/chat?id=chat-7");
+  const expiredWrite = within(open).getByRole("article", {
+    name: "Freigabe abgelaufen: „Seite anlegen“ in Testnotizen",
+  });
+  expect(
+    within(expiredWrite)
+      .getByRole("link", { name: "Im Chat ansehen" })
+      .getAttribute("href"),
+  ).toBe("/chat?id=chat-7");
+  expect(open.textContent).not.toContain("undefined");
+});
+
 test("an Agent Run's Intervention names its Agent and how many Approvals wait, and opens that Run's Approvals", async () => {
   api.route("GET", "/api/me/inbox", () =>
     Response.json({

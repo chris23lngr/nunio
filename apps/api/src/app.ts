@@ -23,6 +23,7 @@ import { registerAgentRoutes } from "./agents.js";
 import { registerApprovalRoutes } from "./approvals.js";
 import type { ArtifactWorkflows } from "./artifact-workflows.js";
 import type { ChatModels } from "./chat-models.js";
+import type { TurnLimits } from "./chats.js";
 import { registerChatRoutes } from "./chats.js";
 import { registerCourseRoutes } from "./courses.js";
 import { registerHomeRoutes } from "./home.js";
@@ -75,6 +76,8 @@ export interface AppBindings {
     connections: Connections;
     /** The web app's origin, where the OAuth callback sends the student back. */
     appOrigin: string;
+    /** How long a Chat turn may send writes and run at all (ADR-0028). */
+    turnLimits: TurnLimits;
   };
 }
 

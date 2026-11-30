@@ -70,6 +70,8 @@ import type { ArtifactWorkflows } from "./artifact-workflows.js";
 import { artifactWorkflowsFromEnv } from "./artifact-workflows.js";
 import type { ChatModels } from "./chat-models.js";
 import { createChatModels } from "./chat-models.js";
+import type { TurnLimits } from "./chats.js";
+import { turnLimits as defaultTurnLimits } from "./chats.js";
 import type { RunWorkflows } from "./run-workflows.js";
 import { runWorkflowsFromEnv } from "./run-workflows.js";
 import type { SourceWorkflows } from "./source-workflows.js";
@@ -110,6 +112,8 @@ export interface AppDeps {
   appOrigin: string;
   /** Mounts the spike c routes when set. */
   spike?: SpikeDeps;
+  /** How long a Chat turn may send writes and run at all; nunio's own by default, shorter in tests. */
+  turnLimits?: TurnLimits;
 }
 
 export function createApp({
@@ -141,6 +145,7 @@ export function createApp({
   understanding,
   integrationCatalog,
   connections,
+  turnLimits = defaultTurnLimits,
 }: AppDeps) {
   const app = new Hono<AppBindings>();
   app.use("*", cors({ origin: appOrigin, credentials: true }));
@@ -184,6 +189,7 @@ export function createApp({
     c.set("integrationCatalog", integrationCatalog);
     c.set("connections", connections);
     c.set("appOrigin", appOrigin);
+    c.set("turnLimits", turnLimits);
     await next();
   });
   // nunio's Client ID Metadata Document is public: vendors fetch it without a session.

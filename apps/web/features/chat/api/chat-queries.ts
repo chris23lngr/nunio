@@ -27,6 +27,8 @@ export type GrantedWrite = Extract<
   Message["parts"][number],
   { type: "tool-integrationWrite" }
 >;
+/** An Integration write of the Chat nunio could not confirm, which the student resolves at the composer. */
+export type UnconfirmedWrite = Chat["unconfirmed"][number];
 /** Where an Artifact an answer started stands; null if it could not be started. */
 export type ChatArtifact = Extract<
   Message["parts"][number],

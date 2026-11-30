@@ -57,3 +57,16 @@ Activity keeps an Agent's Runs as long as the Agent, but Integration content may
 - **After Disconnect** the entries stay, like all Activity. Labels, counts, outcomes and times are nunio's and the catalog's, so they still read, with the Integration marked "getrennt" because the Connection is deleted. Arguments, the summary and anything else sealed under the key show "Inhalt aus einer getrennten Verbindung". Connecting the Integration again makes a new Connection with a new key and restores nothing.
 
 Considered: one entry per read, which floods the Verlauf at up to 20 reads per Run and says no more than a count; copying arguments into the event under the same key, which duplicates the Action; and keeping subjects or page titles in plain text for a more telling Verlauf, which [Where Integration content may flow](https://github.com/chris23lngr/nunio/issues/266) ruled out.
+
+## Amendment (2026-11-30): how long a Chat turn that wrote may run
+
+"Takes its remaining steps (at most 6 in all)" can't hold on the API's platform. Six steps of up to 120 s each, plus 3 granted writes at the gate's 60 s, make 900 s. The API runs on Vercel Hobby, whose functions stop at 300 s, which is also the project's default; configuration can't raise it there, and even Pro stops at 800 s. Once the function stops, a turn that wrote would lose its answer, the case this ADR exists to prevent. So a Chat turn bounds itself ([A turn that wrote runs to the end](https://github.com/chris23lngr/nunio/issues/298)).
+
+- **A step's own time.** Each step has 120 s of its own. While a granted write is out the step's clock stands still, as the model's stream waits for the write.
+- **The turn's time for writes: 200 s.** After that a turn sends no new write: a write call is refused unsent, and the model is told. A turn that wrote ends at its step once any write still out has its outcome, and is saved cut short with nunio's line. 200 s plus a write still in flight (the gate's 60 s and recording it) plus saving fits the function's 300 s.
+- **Any turn's time: 270 s.** A turn that never wrote keeps its old behaviour: it runs until then, and if it hasn't answered it records nothing, as when the platform stopped it. The rest of the function's time is for saving.
+- **A turn's writes are every Action under its answer's key prefix, `chatId:answerId:`.** They include the batch the student decides on that answer's cards. So after one approved write of a batch becomes Unconfirmed, the batch's later approved writes are refused `unconfirmed` too, and nothing more is sent.
+- **Approved writes past the time for writes are left to `reconcile`.** A batch of slow approved writes could otherwise outlast the function. Once the turn's time for writes has run out, a further approved Integration write stays approved and unperformed. The worker's `reconcile` performs it later through the gate, and the report tells the model it is still being performed.
+- **A turn stopped after a write may still be running when the student asks again.** The next turn is told, before the question, what writes were sent for an answer not saved yet, so it doesn't do them again unseen.
+
+On a plan with a longer limit, raising the project's function timeout and these bounds together gives a turn more room; the bounds are constants in the API, checked against `vercel.json` and the default by a test.

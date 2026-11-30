@@ -11,6 +11,7 @@ import {
   Unplug,
 } from "lucide-react";
 import Link from "next/link";
+import { chatHref } from "@/features/chat/chat-routes";
 import type { Intervention } from "../api/inbox-queries";
 import { closedAs, headingOf, kindAs, when } from "../inbox-wording";
 
@@ -61,6 +62,28 @@ const kinds: Record<
 };
 
 /**
+ * An Integration write is checked in its service and resolved in the Chat that made it (ADR-0028); a Run's is
+ * resolved in its Activity, which has no link here yet.
+ */
+function writeShown(
+  kind: Intervention["kind"],
+  write: NonNullable<Intervention["write"]>,
+): { detail?: string; goTo?: { label: string; href: string } } {
+  const unconfirmed = kind === "unconfirmed";
+  return {
+    detail: unconfirmed
+      ? `Prüfe in ${write.integration.name}, ob das passiert ist.`
+      : kinds[kind].detail,
+    goTo: write.chatId
+      ? {
+          label: unconfirmed ? "Im Chat klären" : "Im Chat ansehen",
+          href: chatHref(write.chatId),
+        }
+      : undefined,
+  };
+}
+
+/**
  * One Intervention as a row: open ones offer Verstanden and Nicht hilfreich (and the Run's Approvals or the page that
  * settles its cause); closed ones say how they were closed.
  */
@@ -74,15 +97,19 @@ export function InterventionItem({
   onClose: (as: "acknowledged" | "dismissed") => void;
 }) {
   const heading = headingOf(i);
-  const { icon: Icon, tile, detail } = kinds[i.kind];
-  // A Connection is settled on its own page, once it still exists.
-  const goTo =
-    i.kind === "reconnect"
-      ? i.connection && {
-          label: "Neu anmelden",
-          href: `/settings/connections/${encodeURIComponent(i.connection.integrationKey)}`,
+  const { icon: Icon, tile } = kinds[i.kind];
+  // A Connection is settled on its own page, once it still exists; an Integration write in its Chat.
+  const { detail, goTo } = i.write
+    ? writeShown(i.kind, i.write)
+    : i.kind === "reconnect"
+      ? {
+          detail: kinds[i.kind].detail,
+          goTo: i.connection && {
+            label: "Neu anmelden",
+            href: `/settings/connections/${encodeURIComponent(i.connection.integrationKey)}`,
+          },
         }
-      : kinds[i.kind].goTo;
+      : kinds[i.kind];
   const meta =
     i.kind === "run_approvals"
       ? [kindAs[i.kind], i.title, i.course]
