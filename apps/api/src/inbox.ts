@@ -8,6 +8,7 @@ import {
 } from "@nunio/outreach";
 import type { AppBindings } from "./app.js";
 import { ActionShown, describeAction } from "./approvals.js";
+import { IntegrationWrite, namedWrites } from "./integration-writes.js";
 import {
   body,
   Done,
@@ -58,7 +59,21 @@ const Intervention = z
     action: z
       .lazy(() => ActionShown)
       .nullable()
-      .describe("The Action it is about, as it stands now."),
+      .describe(
+        "The Plan Action it is about, as it stands now; null for an Integration write.",
+      ),
+    write: IntegrationWrite.extend({
+      chatId: z
+        .string()
+        .nullable()
+        .describe(
+          "The Chat that made it, where it is resolved; null for a Run's.",
+        ),
+    })
+      .nullable()
+      .describe(
+        "The Integration write it is about, as nunio names it; null for other kinds.",
+      ),
     shortMinutes: z
       .number()
       .int()
@@ -272,9 +287,20 @@ export function registerInboxRoutes(routes: OpenAPIHono<AppBindings>) {
             : [],
           needsArtifacts ? c.get("artifacts").list(p, {}) : [],
         ]);
+      const named = await namedWrites(c, actions);
       const shown = (actionId: string) => {
         const a = actions.find((x) => x.id === actionId);
-        return a ? describeAction(plan, a.kind, a.args) : null;
+        return a && a.kind !== "integration.call"
+          ? describeAction(plan, a.kind, a.args)
+          : null;
+      };
+      /** An Integration write as nunio names it, with the Chat whose composer resolves it. */
+      const writeAbout = (actionId: string) => {
+        const a = actions.find((x) => x.id === actionId);
+        const write = a && named.get(a.id);
+        return write
+          ? { ...write, chatId: a.runId ? null : a.key.split(":")[0]! }
+          : null;
       };
       const now = new Date();
       const approvalState = (actionId: string) => {
@@ -353,11 +379,14 @@ export function registerInboxRoutes(routes: OpenAPIHono<AppBindings>) {
             ({ subject, run, connection, ...i }) => {
               const action =
                 subject.kind === "action" ? shown(subject.id) : null;
+              const write =
+                subject.kind === "action" ? writeAbout(subject.id) : null;
               const about =
                 subject.kind === "work"
                   ? work.get(subject.id)
                   : subject.kind === "action"
-                    ? action?.work
+                    ? (action?.work ??
+                      (write && { title: write.tool.label, course: null }))
                     : subject.kind === "run"
                       ? run && { title: run.agentName, course: null }
                       : subject.kind === "connection"
@@ -371,6 +400,7 @@ export function registerInboxRoutes(routes: OpenAPIHono<AppBindings>) {
                 title: about?.title ?? goneTitle,
                 course: about?.course ?? null,
                 action,
+                write,
                 run: run && {
                   id: subject.id,
                   agentId: run.agentId,

@@ -50,6 +50,10 @@ import {
   UnconfirmedActionCard,
 } from "./components/proposal-card";
 import {
+  UnconfirmedWriteCard,
+  unconfirmedQuestion,
+} from "./components/unconfirmed-write-card";
+import {
   forgetOpenChat,
   rememberedChat,
   rememberOpenChat,
@@ -291,13 +295,18 @@ export function ChatScreen({
   const [stepping, setStepping] = useState(false);
   // An Action nunio could not confirm comes first, and the student's answer is saved at once: it decides nothing new.
   const unconfirmed = oldestUnconfirmed(messages);
+  // Then an Integration write nunio sent but could not confirm, read from the Chat, not its answers (ADR-0028).
+  const unconfirmedWrite = unconfirmed
+    ? null
+    : (chat.data?.unconfirmed?.[0] ?? null);
   const resolution = useMutation(resolveUnconfirmed(apiOrigin, client));
   const resolve = (resolved: "happened" | "did_not_happen") => {
-    if (!unconfirmed?.action) return;
+    const actionId = unconfirmed?.action?.id ?? unconfirmedWrite?.actionId;
+    if (!actionId) return;
     setError(null);
     setStepping(true);
     resolution.mutate(
-      { actionId: unconfirmed.action.id, resolution: resolved },
+      { actionId, resolution: resolved },
       {
         onError: () =>
           setError("Deine Antwort konnte nicht gespeichert werden."),
@@ -421,11 +430,13 @@ export function ChatScreen({
   const current = batch && progress && batch.proposals[progress.index]!;
   const asking = unconfirmed
     ? happenedQuestion(unconfirmed.action!.shown)
-    : !current
-      ? ""
-      : current.type === "tool-integrationCall"
-        ? `${current.tool.label}?`
-        : question(current.action!.shown);
+    : unconfirmedWrite
+      ? unconfirmedQuestion(unconfirmedWrite)
+      : !current
+        ? ""
+        : current.type === "tool-integrationCall"
+          ? `${current.tool.label}?`
+          : question(current.action!.shown);
 
   const form = useAppForm({
     defaultValues: {
@@ -625,6 +636,14 @@ export function ChatScreen({
                   <UnconfirmedActionCard
                     key={unconfirmed.approvalId}
                     proposal={unconfirmed}
+                    busy={resolution.isPending}
+                    focus={stepping}
+                    onResolve={resolve}
+                  />
+                ) : unconfirmedWrite ? (
+                  <UnconfirmedWriteCard
+                    key={unconfirmedWrite.actionId}
+                    write={unconfirmedWrite}
                     busy={resolution.isPending}
                     focus={stepping}
                     onResolve={resolve}

@@ -279,6 +279,52 @@ describe("raising Interventions from their causes", () => {
     },
   );
 
+  it("raises an Intervention for a Chat's Integration write that is Unconfirmed or whose Approval expired (#298)", async () => {
+    now = at("2026-11-09 08:00");
+    const p = await student();
+    const studentId = p.kind === "student" ? p.studentId : "";
+    const [unconfirmed, expired] = [randomUUID(), randomUUID()];
+    const chatId = randomUUID();
+    for (const [n, [id, status, refusal]] of (
+      [
+        [unconfirmed, "unconfirmed", null],
+        [expired, "refused", "approval_expired"],
+      ] as const
+    ).entries())
+      await admin.action.create({
+        data: {
+          id,
+          studentId,
+          key: `${chatId}:${randomUUID()}:${n}`,
+          kind: "integration.call",
+          // Plain arguments only: the tool's own are sealed under the Connection's key.
+          args: {
+            integrationKey: "testnotizen",
+            connectionId: randomUUID(),
+            toolName: "notes.create_page",
+            pinHash: "a".repeat(64),
+          },
+          status,
+          refusal,
+        },
+      });
+
+    await sender.tick();
+
+    expect(await open(p)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "unconfirmed",
+          subject: { kind: "action", id: unconfirmed },
+        }),
+        expect.objectContaining({
+          kind: "approval_expired",
+          subject: { kind: "action", id: expired },
+        }),
+      ]),
+    );
+  });
+
   it("raises an Intervention for an Unconfirmed Action, which lapses once the student resolves it", async () => {
     now = at("2026-11-09 08:00");
     const p = await student();

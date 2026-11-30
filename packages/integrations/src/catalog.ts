@@ -50,6 +50,15 @@ export function createCatalog({ db }: { db: PrismaClient }) {
         kind: row.kind as CatalogIntegration["kind"],
       }));
     },
+    /** An Integration as its records name it, whatever its status now; null for a key nunio never had. */
+    async integration(
+      integrationKey: string,
+    ): Promise<Pick<CatalogIntegration, "key" | "name" | "logo"> | null> {
+      return db.integration.findUnique({
+        where: { key: integrationKey },
+        select: { key: true, name: true, logo: true },
+      });
+    },
     /** An Integration's classified tools, by name; one withheld until reviewed since it drifted is left out (#295). */
     async tools(integrationKey: string): Promise<CatalogTool[]> {
       const rows = await db.integrationTool.findMany({

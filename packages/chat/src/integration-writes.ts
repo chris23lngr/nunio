@@ -6,6 +6,8 @@ import { modelToolName } from "./integration-reads.js";
 import type { IntegrationCallPart } from "./parts.js";
 import type { Proposal } from "./proposals.js";
 import type { Turn } from "./turn.js";
+import type { TurnStops } from "./turn-stops.js";
+import { WriteRefused } from "./turn-stops.js";
 
 /** A write tool of a Connection the Chat may use, with its pinned definition and what its card shows. */
 export interface WritableTool extends Omit<ReadableTool, "integration"> {
@@ -16,21 +18,27 @@ export interface WritableTool extends Omit<ReadableTool, "integration"> {
   definitionHash: string;
 }
 
-/** What the student sees of a write taken in the turn on its Connection's Grant, without asking. */
+/** What the student sees of a write the turn took without a card: sent on its Connection's Grant, or refused unsent. */
 export type IntegrationWriteOutput = {
   integration: IntegrationCallPart["integration"];
   tool: IntegrationCallPart["tool"];
-  /** Taken "ohne Nachfrage (Immer erlaubt)". */
-  granted: true;
-  /** Where the gate left it; refused only for a key performed before, which a turn never reuses. */
+  /**
+   * Sent on its Connection's Grant, "ohne Nachfrage (Immer erlaubt)"; false for one nunio refused without sending,
+   * after an Unconfirmed write of the turn or once the turn had no time left for writes.
+   */
+  granted: boolean;
+  /** Where it stands; refused when nothing was sent. */
   outcome: "done" | "failed" | "unconfirmed" | "refused";
 };
 
-/** Whether a stored tool output is a granted Integration write's. */
+/** Whether a stored tool output is an Integration write's taken without a card; a read's output has no `granted`. */
 export function isIntegrationWrite(
   output: unknown,
 ): output is IntegrationWriteOutput {
-  return (output as Partial<IntegrationWriteOutput> | null)?.granted === true;
+  return (
+    typeof (output as Partial<IntegrationWriteOutput> | null)?.granted ===
+    "boolean"
+  );
 }
 
 /** What the model is told of a granted write: its label, nunio's outcome, and the service's fenced answer. */
@@ -51,6 +59,8 @@ function told(
     case "unconfirmed":
       return `nunio performed ${write} without asking, as the student always allows it (Immer erlaubt), but could not confirm that it took effect. Ask the student to check in ${integration.name}; nunio will not try it again.`;
     default:
+      if (outcome.status === "refused" && outcome.reason === "unconfirmed")
+        return `nunio did not perform ${write}: an earlier write in this answer could not be confirmed, so nunio takes no further write in it. Nothing was sent. Do not try it again; tell the student.`;
       return `nunio did not perform ${write} (${outcome.status === "refused" ? outcome.reason : outcome.status}). Nothing was sent.`;
   }
 }
@@ -74,14 +84,19 @@ export function integrationWriteTools(
     delegation: Pick<Delegation, "performGranted">;
     /** The turn's Action key for a tool call, the next one at its first use. */
     keyFor: (toolCallId: string) => string;
+    /** From its first write sent, the turn runs to its end; a write in flight doesn't use up the step's time. */
+    stops: Pick<TurnStops, "write">;
   },
 ) {
   const tools: Record<
     string,
     Tool<Record<string, unknown>, IntegrationWriteOutput>
   > = {};
-  /** What each write taken inline shows, by tool call, until it is returned. */
-  const performed = new Map<string, IntegrationWriteOutput>();
+  /** What each write taken inline shows, by tool call, with its arguments: kept, should its output never stream. */
+  const performed = new Map<
+    string,
+    { input: Record<string, unknown>; output: IntegrationWriteOutput }
+  >();
   /** How many writes the turn offered to perform on a Grant: from the first, a failed step can't be run again. */
   let dispatched = 0;
   const toolApproval: Record<
@@ -106,7 +121,7 @@ export function integrationWriteTools(
       description: `${definition.description}\n\n(${integration.name}, write tool: nunio shows the student every argument and calls it once they approve, or at once if they always allow it. Call it only for what the student asked for.)`,
       inputSchema: jsonSchema<Record<string, unknown>>(definition.inputSchema),
       // Runs only for a write the gate performed on its Grant; an asked one waits for the student instead.
-      execute: async (_, { toolCallId }) => performed.get(toolCallId)!,
+      execute: async (_, { toolCallId }) => performed.get(toolCallId)!.output,
       toModelOutput: turn.modelOutput,
     });
     // Called for each call in the order the model made them, so the turn's keys follow that order.
@@ -123,22 +138,48 @@ export function integrationWriteTools(
       const connectionsRead = [...turn.connectionsRead];
       // Counted before it is sent, as a write that throws may have gone out all the same.
       dispatched += 1;
-      const outcome = await granted.delegation.performGranted(granted.p, {
-        key: granted.keyFor(toolCallId),
-        intent: { kind: "integration.call", ...args },
-        connectionsRead,
-      });
+      const key = granted.keyFor(toolCallId);
+      let outcome: ActionOutcome | null;
+      try {
+        outcome = await granted.stops.write(
+          () =>
+            granted.delegation.performGranted(granted.p, {
+              key,
+              intent: { kind: "integration.call", ...args },
+              connectionsRead,
+            }),
+          // Recorded by the gate: the answer must be saved to show it.
+          (recorded) => recorded !== null,
+        );
+      } catch (error) {
+        if (!(error instanceof WriteRefused)) throw error;
+        // The turn sends no further write: nothing went out, and the gate recorded nothing.
+        dispatched -= 1;
+        turn.give(
+          toolCallId,
+          `nunio did not send "${label}" in ${integration.name}: this answer has no time left for writes. Nothing was sent. Tell the student to ask again.`,
+        );
+        performed.set(toolCallId, {
+          input,
+          output: { ...shown, granted: false, outcome: "refused" },
+        });
+        return undefined;
+      }
       if (outcome) {
         turn.give(toolCallId, told(shown, outcome));
         performed.set(toolCallId, {
-          ...shown,
-          granted: true,
-          outcome:
-            outcome.status === "done" ||
-            outcome.status === "failed" ||
-            outcome.status === "refused"
-              ? outcome.status
-              : "unconfirmed",
+          input,
+          output: {
+            ...shown,
+            // Refused here only after an Unconfirmed write of the turn: no Grant was used.
+            granted: outcome.status !== "refused",
+            outcome:
+              outcome.status === "done" ||
+              outcome.status === "failed" ||
+              outcome.status === "refused"
+                ? outcome.status
+                : "unconfirmed",
+          },
         });
         return undefined;
       }
@@ -158,5 +199,13 @@ export function integrationWriteTools(
     toolApproval,
     /** How many writes the turn offered to perform on a Grant so far. */
     dispatched: () => dispatched,
+    /** The writes taken on a Grant so far, as their parts show them. */
+    performed: () =>
+      [...performed].map(([toolCallId, { input, output }]) => ({
+        type: "tool-integrationWrite" as const,
+        toolCallId,
+        input,
+        output,
+      })),
   };
 }

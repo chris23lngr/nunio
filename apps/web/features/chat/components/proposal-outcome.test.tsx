@@ -199,7 +199,10 @@ test("an Integration write that could not be asked says so", () => {
   ).toBeTruthy();
 });
 
-const granted = (outcome: GrantedWrite["output"]["outcome"]): GrantedWrite => ({
+const granted = (
+  outcome: GrantedWrite["output"]["outcome"],
+  onGrant = true,
+): GrantedWrite => ({
   type: "tool-integrationWrite",
   toolCallId: "call-1",
   input: { content: "Eigenwerte", title: "Woche 3" },
@@ -214,7 +217,7 @@ const granted = (outcome: GrantedWrite["output"]["outcome"]): GrantedWrite => ({
       label: "Seite anlegen",
       headlineArgument: "title",
     },
-    granted: true,
+    granted: onGrant,
     outcome,
   },
 });
@@ -243,3 +246,12 @@ test.each([
     screen.getByText(label);
   },
 );
+
+test("a write nunio refused without sending reads „Nicht gesendet“, never „ohne Nachfrage (Immer erlaubt)“", () => {
+  render(<GrantedWriteOutcome write={granted("refused", false)} />);
+
+  screen.getByText("Nicht gesendet");
+  screen.getByText("Testnotizen");
+  expect(screen.queryByText(/Immer erlaubt/)).toBeNull();
+  screen.getByText("Woche 3");
+});
