@@ -607,6 +607,8 @@ export function createChats({
       started,
       closeReads: reads.close,
       dispatched: writes.dispatched,
+      /** The Connections earlier turns read, already saved for the Chat. */
+      readEarlier: new Set(earlierReads.map((row) => row.connectionId)),
     };
   }
   /** The saved answers of a Chat, newest first, with their parts opened. */
@@ -1004,6 +1006,7 @@ export function createChats({
         started: artifact,
         closeReads,
         dispatched,
+        readEarlier,
       } = setUp;
       const messages: ModelMessage[] = [
         ...history.turns.flatMap((turn): ModelMessage[] => [
@@ -1131,13 +1134,12 @@ export function createChats({
           },
         });
         await recordLastActivity(tx, chatId, createdAt);
-        // Saved with the answer that holds what was read, for every later turn.
+        // Saved with the answer that holds what was read, for every later turn. Only this turn's reads: the answer is
+        // sealed under their Connections, so each is still there, while an earlier one may be Disconnected meanwhile.
         await tx.chatConnectionRead.createMany({
-          data: [...turn.connectionsRead].map((connectionId) => ({
-            chatId,
-            connectionId,
-            studentId,
-          })),
+          data: [...turn.connectionsRead]
+            .filter((connectionId) => !readEarlier.has(connectionId))
+            .map((connectionId) => ({ chatId, connectionId, studentId })),
           skipDuplicates: true,
         });
         return tx.chatMessage.create({

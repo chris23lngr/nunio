@@ -137,7 +137,14 @@ export function IntegrationApprovalCard({
         <p className="pt-1 text-sm text-base-600">
           Normalerweise „Immer erlaubt“. nunio fragt diesmal, weil dieser Chat
           vorher Inhalte aus{" "}
-          {new Intl.ListFormat("de", { type: "conjunction" }).format(taintedBy)}{" "}
+          {new Intl.ListFormat("de", { type: "conjunction" }).format(
+            // One Disconnected since has no name left; several such read as one.
+            [
+              ...new Set(
+                taintedBy.map((name) => name ?? "einer getrennten Verbindung"),
+              ),
+            ],
+          )}{" "}
           gelesen hat.
         </p>
       )}

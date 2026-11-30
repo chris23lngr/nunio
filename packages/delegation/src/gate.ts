@@ -201,10 +201,13 @@ export interface ActionRecord {
   } | null;
   events: { at: Date; type: string; detail: unknown }[];
 }
-/** A Connection read before an Integration write, with its Integration as the catalog names it (#297). */
+/**
+ * A Connection read before an Integration write, with its Integration as the catalog names it (#297); null for one
+ * Disconnected before the write was asked.
+ */
 export interface TaintingConnection {
   connectionId: string;
-  integration: { key: string; name: string };
+  integration: { key: string; name: string } | null;
 }
 /** An Action whose Approval is still open at `at`: unanswered, not withdrawn and not yet expired, which no timer marks. */
 export const openApprovalAt = (at: Date) => ({
@@ -395,7 +398,7 @@ export interface PerformRequest {
   connectionsRead?: readonly string[];
 }
 
-/** The student's Connections among `ids`, in their order, with their Integrations; one that is gone drops out. */
+/** The Connections `ids` name, in their order, with their Integrations; one that is gone still tainted the write. */
 async function taintingConnections(
   tx: Transaction,
   ids: readonly string[],
@@ -404,10 +407,10 @@ async function taintingConnections(
     where: { id: { in: [...ids] } },
     select: { id: true, integration: { select: { key: true, name: true } } },
   });
-  return ids.flatMap((id) => {
-    const row = rows.find((r) => r.id === id);
-    return row ? [{ connectionId: id, integration: row.integration }] : [];
-  });
+  return ids.map((id) => ({
+    connectionId: id,
+    integration: rows.find((r) => r.id === id)?.integration ?? null,
+  }));
 }
 
 /** The UTC offset of a time zone at an instant, in milliseconds. */

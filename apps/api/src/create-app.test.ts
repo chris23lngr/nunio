@@ -15211,6 +15211,39 @@ describe("a Chat reading through its Connections (#291)", () => {
         expect(callsTo("notes.create_page") - before).toBe(0);
       });
 
+      it("saves the answer when a Connection read in an earlier turn is Disconnected while it answers", async () => {
+        const chat = await readingChat("lea-taint-gone");
+        const mail = await emailConnection(chat.cookie);
+        await admin.chatConnectionRead.create({
+          data: {
+            chatId: chat.chatId,
+            connectionId: mail,
+            studentId: await studentId(chat.cookie),
+          },
+        });
+        // Disconnect takes the Connection's row, and its taint, while the model answers.
+        steps.push(() => {
+          finishAnswer = admin.connection
+            .delete({ where: { id: mail } })
+            .then(() => undefined);
+          return says("Hallo!");
+        });
+
+        try {
+          const answered = await askInChat(chat.headers, chat.chatId, "Hallo?");
+
+          expect(answered.status).toBe(200);
+          expect(answered.body).toMatchObject({ role: "assistant" });
+        } finally {
+          finishAnswer = undefined;
+        }
+        expect(
+          await admin.chatConnectionRead.count({
+            where: { chatId: chat.chatId },
+          }),
+        ).toBe(0);
+      });
+
       it("names no taint on a card the tool always asks for", async () => {
         const chat = await readingChat("lea-taint-share");
         const mail = await emailConnection(chat.cookie);
@@ -15936,5 +15969,132 @@ describe("a Chat reading mail (#292)", () => {
     expect(row.derivedFromConnections).toEqual([connectionId]);
     expect(row.contentKey).not.toBeNull();
     expect(row.partsKey).not.toBeNull();
+  });
+  describe("then writing to another Connection (taint, #297)", () => {
+    beforeAll(async () => {
+      // Offers Testnotizen beside Email; its writes here are only ever asked, so its server is never reached.
+      await seedIntegrationCatalog(admin, {
+        url: "https://mcp.nunio.test",
+        mcpUrl: "https://mcp.nunio.test/mcp",
+      });
+    });
+
+    afterAll(async () => {
+      await admin?.integration.update({
+        where: { key: "testnotizen" },
+        data: { status: "hidden" },
+      });
+    });
+
+    /** A mail Chat that also has Testnotizen switched on, its page tool set to Immer erlaubt. */
+    async function mailAndNotesChat(name: string) {
+      const chat = await mailChat(name);
+      const id = randomUUID();
+      const owner = await admin.connection.findUniqueOrThrow({
+        where: { id: chat.connectionId },
+      });
+      const { wrapped } = sourceKeys.generateConnectionKey(id);
+      await admin.connection.create({
+        data: {
+          id,
+          studentId: owner.studentId,
+          integrationKey: "testnotizen",
+          accountLabel: "Leas Notizen",
+          keyVersion: wrapped.version,
+          keyCiphertext: wrapped.ciphertext,
+        },
+      });
+      await admin.grant.create({
+        data: {
+          id: randomUUID(),
+          studentId: owner.studentId,
+          connectionId: id,
+          toolName: "notes.create_page",
+        },
+      });
+      const selected = await app.request(
+        `${apiOrigin}/api/me/chats/${chat.chatId}/connections`,
+        {
+          method: "PUT",
+          headers: chat.headers,
+          body: JSON.stringify({ connections: ["email", "testnotizen"] }),
+        },
+      );
+      expect(selected.status).toBe(200);
+      return chat;
+    }
+
+    const page = { title: "Sprechstunde", content: "Verschoben." };
+    /** The answer's Integration write card, as the student is asked it. */
+    const cardOf = (body: { parts: { type: string }[] }) =>
+      body.parts.find((part) => part.type === "tool-integrationCall");
+
+    it("asks a granted write in a later turn after the Chat read mail, naming E-Mail", async () => {
+      const chat = await mailAndNotesChat("lea-taint-later");
+      steps.push(
+        calls("email__email_search", { sender: "lenz@uni.test" }),
+        says("Keine Mail von Prof. Lenz."),
+      );
+      const read = await askInChat(
+        chat.headers,
+        chat.chatId,
+        "Hat Prof. Lenz geschrieben?",
+      );
+      expect(read.status).toBe(200);
+      expect(
+        await admin.chatConnectionRead.findMany({
+          where: { chatId: chat.chatId },
+          select: { connectionId: true },
+        }),
+      ).toEqual([{ connectionId: chat.connectionId }]);
+
+      steps.push(calls("testnotizen__notes_create_page", page));
+      const written = await askInChat(
+        chat.headers,
+        chat.chatId,
+        "Lege eine Seite an.",
+      );
+
+      expect(
+        written.body.parts.filter(
+          (part: { type: string }) => part.type === "tool-integrationWrite",
+        ),
+      ).toEqual([]);
+      expect(cardOf(written.body)).toMatchObject({
+        tool: { grantable: true },
+        action: { status: "awaiting_approval", taintedBy: ["E-Mail"] },
+      });
+    });
+
+    it("asks a granted write made after reading mail in the same turn", async () => {
+      const chat = await mailAndNotesChat("lea-taint-same");
+      steps.push(
+        calls("email__email_search", { sender: "lenz@uni.test" }),
+        calls("testnotizen__notes_create_page", page),
+      );
+
+      const answered = await askInChat(
+        chat.headers,
+        chat.chatId,
+        "Lege eine Seite zu Lenz' Mails an.",
+      );
+
+      expect(answered.status).toBe(200);
+      expect(cardOf(answered.body)).toMatchObject({
+        tool: { grantable: true },
+        action: { status: "awaiting_approval", taintedBy: ["E-Mail"] },
+      });
+      const action = await admin.action.findFirstOrThrow({
+        where: { key: { startsWith: `${chat.chatId}:${answered.body.id}:` } },
+        include: { approval: true },
+      });
+      expect(action.grantId).toBeNull();
+      expect(action.approval?.taintedBy).toEqual([
+        {
+          connectionId: chat.connectionId,
+          integration: { key: "email", name: "E-Mail" },
+        },
+      ]);
+    });
   });
 });

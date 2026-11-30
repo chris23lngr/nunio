@@ -9,7 +9,7 @@ const proposal = (
   args: Record<string, unknown>,
   headlineArgument: string | null = "title",
   grantable = true,
-  taintedBy: string[] = [],
+  taintedBy: (string | null)[] = [],
 ): IntegrationProposal => ({
   type: "tool-integrationCall",
   toolCallId: "call-1",
@@ -158,6 +158,25 @@ test("says it asks a write that is Immer erlaubt because the Chat read other Int
     "Normalerweise „Immer erlaubt“. nunio fragt diesmal, weil dieser Chat vorher Inhalte aus E-Mail und Kalender gelesen hat.",
   );
   expect(screen.queryByRole("checkbox")).toBeNull();
+});
+
+test("says so for a Connection Disconnected since it was read", () => {
+  render(
+    <IntegrationApprovalCard
+      proposal={proposal({ title: "Woche 3" }, "title", true, [
+        "E-Mail",
+        null,
+        null,
+      ])}
+      position={{ index: 0, total: 1 }}
+      busy={false}
+      onDecide={() => {}}
+    />,
+  );
+
+  screen.getByText(
+    "Normalerweise „Immer erlaubt“. nunio fragt diesmal, weil dieser Chat vorher Inhalte aus E-Mail und einer getrennten Verbindung gelesen hat.",
+  );
 });
 
 test("never says so on a card the tool always asks for", () => {

@@ -825,7 +825,7 @@ describe("decideAction for an Integration Action", () => {
   });
 
   // The caller passes every Connection read so far: read directly through its tools, or a record that lists it, such
-  // as a Notice pulled in through the Inbox tool. Both reach the gate alike, as one set.
+  // as a Notice pulled in through the Inbox tool (inbox-tool.test.ts). Both reach the gate alike, as one set.
   describe("after the Chat read another Connection (taint)", () => {
     const granted = { connectionGrant: { id: "grant-1" }, grantedWrites: 0 };
     const tainted = (...connectionIds: string[]) => ({
@@ -838,11 +838,6 @@ describe("decideAction for an Integration Action", () => {
         "asks instead of acting on the Grant after a direct read of another Connection",
         { ...granted, connectionsRead: ["connection-mail"] },
         tainted("connection-mail"),
-      ],
-      [
-        "asks after a record that lists another Connection was pulled in",
-        { ...granted, connectionsRead: ["connection-notice"] },
-        tainted("connection-notice"),
       ],
       [
         "names every other Connection read, in the order given",

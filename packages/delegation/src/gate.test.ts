@@ -1385,6 +1385,30 @@ describe("Integration Actions", () => {
     ]);
   });
 
+  it("still names a Connection Disconnected before the write was asked", async () => {
+    const s = await student();
+    const c = await connection(s);
+    await grant(s, c);
+    const g = integrationGate(
+      fakeIntegration().executor,
+      fakeActionArgs().actionArgs,
+    );
+    const key = `chat-9:message-6:${randomUUID()}`;
+    const gone = randomUUID();
+
+    await g.perform(s.p, {
+      key,
+      intent: createPage(c),
+      connectionsRead: [gone],
+    });
+    const [record] = await g.history(s.p, { keys: [key] });
+
+    expect(record?.status).toBe("awaiting_approval");
+    expect(record?.approval?.taintedBy).toEqual([
+      { connectionId: gone, integration: null },
+    ]);
+  });
+
   it("names no taint on a write its Connection holds no Grant for", async () => {
     const s = await student();
     const c = await connection(s);

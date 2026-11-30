@@ -230,9 +230,9 @@ const Part = z
               "Every argument of the exact Action, opened while it awaits the student, to show as plain text; null otherwise.",
             ),
           taintedBy: z
-            .array(z.string())
+            .array(z.string().nullable())
             .describe(
-              "The Integrations, by name, whose content the Chat read before this write, which made it ask though the tool is Immer erlaubt; empty when that didn't cause the ask.",
+              "The Integrations, by name, whose content the Chat read before this write, which made it ask though the tool is Immer erlaubt; null for a Connection Disconnected before it was asked; empty when that didn't cause the ask.",
             ),
         })
         .nullable()
@@ -437,7 +437,7 @@ async function withActions(
                     arguments: opened,
                     taintedBy:
                       record?.approval?.taintedBy?.map(
-                        (tainting) => tainting.integration.name,
+                        (tainting) => tainting.integration?.name ?? null,
                       ) ?? [],
                   }
                 : null,

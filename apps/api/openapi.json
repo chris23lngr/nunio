@@ -2377,9 +2377,12 @@
                   "taintedBy": {
                     "type": "array",
                     "items": {
-                      "type": "string"
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     },
-                    "description": "The Integrations, by name, whose content the Chat read before this write, which made it ask though the tool is Immer erlaubt; empty when that didn't cause the ask."
+                    "description": "The Integrations, by name, whose content the Chat read before this write, which made it ask though the tool is Immer erlaubt; null for a Connection Disconnected before it was asked; empty when that didn't cause the ask."
                   }
                 },
                 "required": [
