@@ -15482,25 +15482,33 @@ describe("a Chat reading through its Connections (#291)", () => {
           ).json()) as { unconfirmed: unknown[] }
         ).unconfirmed;
 
-      /** The Inbox's Interventions about one Action, as the student sees them. */
-      const interventionsAbout = async (
-        headers: Record<string, string>,
+      /**
+       * The Inbox's Intervention about one Action, as the student sees it, once outreach's sync raised it for this
+       * cause (that `causesOf` holds it for an Integration write is the outreach tick test's).
+       */
+      const raisedAbout = async (
+        chat: { cookie: string; headers: Record<string, string> },
         actionId: string,
+        kind: "unconfirmed" | "approval_expired",
       ) => {
+        const id = randomUUID();
+        await admin.intervention.create({
+          data: {
+            id,
+            studentId: await studentId(chat.cookie),
+            kind,
+            dedupeKey: `${kind}:${actionId}`,
+            actionId,
+          },
+        });
         const inbox = await app.request(`${apiOrigin}/api/me/inbox`, {
-          headers,
+          headers: chat.headers,
         });
         expect(inbox.status).toBe(200);
         const { interventions } = (await inbox.json()) as {
-          interventions: { id: string; kind: string; write: unknown }[];
+          interventions: { id: string }[];
         };
-        const ids = (
-          await admin.intervention.findMany({
-            where: { dedupeKey: { endsWith: `:${actionId}` } },
-            select: { id: true },
-          })
-        ).map((row) => row.id);
-        return interventions.filter((i) => ids.includes(i.id));
+        return interventions.filter((i) => i.id === id);
       };
 
       const resolve = (
@@ -15656,7 +15664,7 @@ describe("a Chat reading through its Connections (#291)", () => {
         ]);
 
         // The Inbox raises one Intervention for it, naming the write and leading to its Chat.
-        expect(await interventionsAbout(chat.headers, actions[0]!.id)).toEqual([
+        expect(await raisedAbout(chat, actions[0]!.id, "unconfirmed")).toEqual([
           expect.objectContaining({
             kind: "unconfirmed",
             title: "Seite anlegen",
@@ -15776,16 +15784,16 @@ describe("a Chat reading through its Connections (#291)", () => {
           data: { status: "refused", refusal: "approval_expired" },
         });
 
-        expect(await interventionsAbout(chat.headers, card.action!.id)).toEqual(
-          [
-            expect.objectContaining({
-              kind: "approval_expired",
-              title: "Seite anlegen",
-              action: null,
-              write: expect.objectContaining({ chatId: chat.chatId }),
-            }),
-          ],
-        );
+        expect(
+          await raisedAbout(chat, card.action!.id, "approval_expired"),
+        ).toEqual([
+          expect.objectContaining({
+            kind: "approval_expired",
+            title: "Seite anlegen",
+            action: null,
+            write: expect.objectContaining({ chatId: chat.chatId }),
+          }),
+        ]);
       });
 
       it("cuts a turn that wrote short once its time for writes ran out, saving it with the write", async () => {
@@ -15873,20 +15881,23 @@ describe("a Chat reading through its Connections (#291)", () => {
         );
       });
 
-      it("leaves an approved write to reconcile once the turn's time for writes ran out, sending nothing", async () => {
+      it("leaves the batch's next approved write to reconcile once the turn's time for writes ran out", async () => {
         const timed = createApp({
           ...appDeps,
-          turnLimits: { writesMs: 1, answerMs: 60_000 },
+          turnLimits: { writesMs: 300, answerMs: 60_000 },
         });
         const chat = await readingChat("lea-asked-late");
-        const { parts } = await askToWrite(chat, [
-          "testnotizen__notes_create_page",
-          pageTitled("Woche 1"),
-        ]);
-        const card = parts.find(
+        const { parts } = await askToWrite(
+          chat,
+          ["testnotizen__notes_create_page", pageTitled("Woche 1")],
+          ["testnotizen__notes_create_page", pageTitled("Woche 2")],
+        );
+        const cards = parts.filter(
           (part) => part.type === "tool-integrationCall",
-        )!;
+        );
         const before = callsTo("notes.create_page");
+        // The first outlasts the turn's time for writes.
+        fake.script("notes.create_page", { kind: "delay", ms: 1_000 });
         prompts.length = 0;
 
         await sseChunks(
@@ -15896,28 +15907,31 @@ describe("a Chat reading through its Connections (#291)", () => {
               method: "POST",
               headers: chat.headers,
               body: JSON.stringify({
-                decisions: [
-                  {
-                    approvalId: card.approvalId,
-                    decision: "approve",
-                    fingerprint: card.action!.fingerprint,
-                  },
-                ],
+                decisions: cards.map((card) => ({
+                  approvalId: card.approvalId,
+                  decision: "approve",
+                  fingerprint: card.action!.fingerprint,
+                })),
               }),
             },
           ),
         );
 
-        expect(callsTo("notes.create_page") - before).toBe(0);
-        const action = await admin.action.findUniqueOrThrow({
-          where: { id: card.action!.id },
-          include: { approval: true },
-        });
-        expect([action.status, action.approval?.decision]).toEqual([
+        expect(callsTo("notes.create_page") - before).toBe(1);
+        const [first, second] = await Promise.all(
+          cards.map((card) =>
+            admin.action.findUniqueOrThrow({
+              where: { id: card.action!.id },
+              include: { approval: true },
+            }),
+          ),
+        );
+        expect(first!.status).toBe("done");
+        expect([second!.status, second!.approval?.decision]).toEqual([
           "awaiting_approval",
           "approved",
         ]);
-        expect(toolResults(prompts[0])[0]).toContain("still performing it");
+        expect(toolResults(prompts[0])[1]).toContain("still performing it");
       });
     });
   });
