@@ -108,7 +108,7 @@ type McpIntegration = {
 };
 
 /** An issuer as nunio compares it: without a trailing slash. */
-const issuerOf = (url: string | URL) => String(url).replace(/\/+$/, "");
+export const issuerOf = (url: string | URL) => String(url).replace(/\/+$/, "");
 
 const sha256 = (value: string) =>
   createHash("sha256").update(value).digest("hex");

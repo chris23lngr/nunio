@@ -27,7 +27,7 @@ export type Refusal =
   | "run_ended"
   /** An Integration Action's Connection Needs reconnection. */
   | "needs_reconnection"
-  /** An Integration tool nunio doesn't offer now (unclassified, removed, blocked or not a write), or a Chat-only one in a Run. */
+  /** An Integration tool nunio doesn't offer now (unclassified, withheld, removed, blocked or not a write), or a Chat-only one in a Run. */
   | "tool_unavailable";
 
 /** What the Plan's rules (`plan.check`) refuse a Study Block for: an Agent is refused these in every mode. */

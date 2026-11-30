@@ -44,7 +44,7 @@ export interface ConnectionTool {
   class: ToolClass;
   /** Null for read and blocked tools, which have no setting. */
   mode: ToolMode | null;
-  /** Whether nunio offers it at all; a blocked tool never is. */
+  /** Whether nunio offers it at all; a blocked tool never is, nor one withheld until reviewed (#295). */
   available: boolean;
 }
 
@@ -384,7 +384,7 @@ export function createConnections({
           label: tool.label,
           class: tool.class as ToolClass,
           mode: modeOf(tool, granted.has(tool.name)),
-          available: tool.class !== "blocked",
+          available: tool.class !== "blocked" && tool.withheldAt === null,
         })),
       };
     },
@@ -392,7 +392,7 @@ export function createConnections({
     /**
      * Sets a write tool to Nachfragen or Immer erlaubt: Immer erlaubt is a Grant held by the Connection, in every Chat
      * and Agent (ADR-0001). Only a plain write tool nunio classified can be set; never an always-asked, Chat-only,
-     * read, blocked or unclassified one.
+     * read, blocked, withheld or unclassified one.
      */
     async setToolMode(
       p: Principal,
@@ -410,6 +410,7 @@ export function createConnections({
         });
         if (
           !tool ||
+          tool.withheldAt !== null ||
           !isGrantable({
             class: tool.class as ToolClass,
             chatOnly: tool.chatOnly,

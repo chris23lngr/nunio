@@ -10,6 +10,8 @@ import type { Principal, Transaction } from "@nunio/delegation";
 import { withOwner } from "@nunio/delegation";
 import type { ConnectionCredentialKeys } from "@nunio/keys";
 import { raiseForReconnection } from "@nunio/outreach";
+import type { ListedTool } from "./drift.js";
+import { checkTools } from "./drift.js";
 import { expiryOf } from "./oauth.js";
 import { publicFetch } from "./public-fetch.js";
 
@@ -59,6 +61,8 @@ export interface McpAccess {
     cause: "unauthorized" | "insufficient_scope",
     used: McpServer,
   ): Promise<void>;
+  /** Checks the server's listing against the pins (see `checkTools`): the tools nunio offers of it. */
+  offered(listed: readonly ListedTool[]): Promise<Set<string>>;
 }
 
 /** An OAuth Connection's credentials as `connection_credential` holds them, sealed. */
@@ -492,6 +496,19 @@ export function connectionAccess(
       );
     },
     refreshed: (stale) => refresh(stale.accessToken),
+    offered: (listed) =>
+      withOwner(db, p, async (tx) => {
+        const row = await tx.connection.findFirst({
+          where: { id: connectionId },
+          select: { integrationKey: true },
+        });
+        if (!row) throw new Unavailable();
+        return checkTools(
+          tx,
+          { integrationKey: row.integrationKey, connectionId },
+          listed,
+        );
+      }),
     async refused(cause, used) {
       const credential = sealedOf.get(used);
       if (!credential) return;

@@ -28,6 +28,7 @@ model Integration {
   createdAt          DateTime @default(now())
 
   tools        IntegrationTool[]
+  observations IntegrationToolObservation[]
   connections  Connection[]
   oauthFlows   OAuthFlow[]
   oauthClients OAuthClient[]
@@ -55,9 +56,30 @@ model IntegrationTool {
   chatOnly         Boolean     @default(false)
   /// When staff last reviewed the server's live definition; null for nunio's own tools.
   reviewedAt       DateTime?
+  /// Since when it is withheld: a listing found the server changed its definition or dropped it (#295). Only the
+  /// review migration clears it.
+  withheldAt       DateTime?
 
   @@id([integrationKey, name])
   @@map("integration_tool")
+}
+
+// What a listing of a catalog server found differing from the pins (#295): one row per tool and definition seen, a
+// removal having neither. Unique on (integrationKey, toolName, definitionHash) with NULLS NOT DISTINCT, in SQL.
+model IntegrationToolObservation {
+  id             String      @id
+  integrationKey String
+  integration    Integration @relation(fields: [integrationKey], references: [key])
+  /// The server's own tool name.
+  toolName       String
+  /// sha256 of the definition the server listed; null when it no longer lists the tool.
+  definitionHash String?
+  /// { description, inputSchema } as the server listed it.
+  definition     Json?
+  firstSeenAt    DateTime    @default(now())
+  lastSeenAt     DateTime    @default(now())
+
+  @@map("integration_tool_observation")
 }
 
 // A student's Connection to an Integration (#261): at most one per student and Integration. Its credentials sit in

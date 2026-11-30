@@ -170,7 +170,7 @@ async function readableToolsOf(
           name: true,
           kind: true,
           tools: {
-            where: { class: "read", chatOnly: false },
+            where: { class: "read", chatOnly: false, withheldAt: null },
             orderBy: { name: "asc" },
           },
         },

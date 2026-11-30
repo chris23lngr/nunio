@@ -27,7 +27,8 @@ const testnotizenClasses: Record<
 
 /**
  * Adds Testnotizen, served by the fake MCP server at `fake` and registering through CIMD with the fake as its issuer,
- * and offers it and Email. Runs as the migration role; running it again overwrites what it seeded.
+ * and offers it and Email. Runs as the migration role; running it again overwrites what it seeded, and no tool stays
+ * withheld.
  */
 export async function seedIntegrationCatalog(
   db: PrismaClient,
@@ -67,6 +68,8 @@ export async function seedIntegrationCatalog(
         definition: definition as object,
         definitionHash: definitionHash(definition),
         reviewedAt,
+        // Reviewed again, as a review migration does after drift.
+        withheldAt: null,
       };
       return db.integrationTool.upsert({
         where: {

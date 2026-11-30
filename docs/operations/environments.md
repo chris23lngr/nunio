@@ -161,6 +161,28 @@ An operator login created before `toolsAvailable` existed (migration `2026112010
 
 The runtime role reads the catalog and may write only the synced columns. It cannot change the founder's switches or read the audit trail.
 
+## Integration catalog
+
+Integrations and their tools are rows changed through migrations (#280, #262). Each tool is pinned by a hash of its definition (description and input schema). Each time nunio opens a session on an MCP server, for a Chat turn's or a Run step's reads or for a write, it lists the server's tools and compares them with the pins (#295):
+
+- **A new tool** is never offered.
+- **A changed or removed tool** is withheld (`integration_tool."withheldAt"`) for every student until a review migration clears it. Its Grants stay stored but have no effect, and the gate refuses its Actions with `tool_unavailable`, even approved ones. A removed tool's Grant also ends for each student whose listing finds it gone.
+- **Recording and alerts.** What the server listed is recorded in `integration_tool_observation`, one row per tool and definition, with first and last seen. A drift seen for the first time logs `an Integration's tools drifted from their pins` at error level on Vercel or Render, naming only the Integration and tools.
+
+Inspect the catalog from the repo root after building:
+
+```sh
+node --env-file=.env.operator packages/integrations/dist/integration-catalog-cli.js observe notion
+node --env-file=.env.operator packages/integrations/dist/integration-catalog-cli.js drift
+```
+
+- **`observe <integration>`** prints the sign-in URL for a staff account at the vendor, waits for the browser to come back to a loopback address on this machine, then prints one JSON line per live tool. Each line has its definition, its `definitionHash`, the server's annotations as a hint, and its status against the pins (`new`, `changed` or `pinned`); a pinned tool the server no longer lists is printed as `removed`. It works for a `hidden` Integration. It registers its own client through DCR, since nunio's Client ID Metadata Document lists only the API's callbacks, and keeps the tokens only in memory.
+- **`drift`** lists observations not reviewed yet: a `new` tool without a catalog row, and a `changed` or `removed` one whose tool is still withheld.
+
+**Reviewing.** A review migration sets the tool's class, `definition`, `definitionHash` and `reviewedAt` from `observe`'s output, and sets `"withheldAt" = NULL`. A new tool gets a row, `blocked` if it should never be offered. A tool the vendor dropped stays withheld, or is set `blocked`. If the vendor rolled a change back, clearing `"withheldAt"` alone is enough. A listing that still finds it drifted withholds it again. Reclassifying a tool away from `write` ends its Grants for every student, through the `integration_tool_reclassified` trigger.
+
+Neither command changes the catalog. The operator connection needs `SELECT` on `integration`, `integration_tool` and `integration_tool_observation`.
+
 ## Sessions and deletion requests (Phase 3)
 
 Students list and revoke sessions, or sign out everywhere, from `/account`. `POST /api/me/deletion-request` requires the student's password, records the request and ends every session in one transaction; later sign-in is refused. Mutations under `/api/me/*` are accepted only from `APP_ORIGIN`.

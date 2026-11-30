@@ -68,6 +68,32 @@ describe("an Integration write", () => {
     expect(fake.calls.at(-1)?.arguments).toEqual(page);
   });
 
+  it("never calls a tool the server's listing drifted from its pin, so nothing is sent", async () => {
+    const before = callsTo("notes.create_page");
+    const access = {
+      ...fixedAccess(async () => ({
+        mcpUrl: fake.mcpUrl,
+        transport: "http",
+        accessToken,
+      })),
+      // As when the listing shows the tool changed since review.
+      offered: async () => new Set(["notes.search"]),
+    };
+
+    const result = await callMcpWrite(access, "notes.create_page", page, {
+      fakes: true,
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    expect(result).toEqual({
+      status: "rejected",
+      detail: "tool_unavailable",
+      result:
+        "nunio doesn't offer this tool now. Nothing was sent; answer without it.",
+    });
+    expect(callsTo("notes.create_page")).toBe(before);
+  });
+
   it.each<[string, McpFault, string]>([
     [
       "a tool error",
@@ -313,6 +339,23 @@ describe("a write that gets no answer", () => {
                 protocolVersion: "2025-11-25",
                 capabilities: { tools: {} },
                 serverInfo: { name: "scripted", version: "1.0.0" },
+              },
+            }),
+          );
+      if (message.method === "tools/list")
+        return void res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: message.id,
+              result: {
+                tools: [
+                  {
+                    name: "notes.create_page",
+                    inputSchema: { type: "object" },
+                  },
+                ],
               },
             }),
           );

@@ -54,6 +54,7 @@ import {
   createConnections,
   createIntegrationExecutor,
   createIntegrationReads,
+  definitionHash,
 } from "@nunio/integrations";
 import type {
   FakeMailServer,
@@ -65,6 +66,7 @@ import {
   startFakeMailServer,
   startFakeMcpServer,
   startSmtpFaultServer,
+  testnotizenTools,
 } from "@nunio/integrations/testing";
 import { createConnectionCredentialKeys, createSourceKeys } from "@nunio/keys";
 import type {
@@ -15384,6 +15386,252 @@ describe("a Chat reading through its Connections (#291)", () => {
       expect(prompts).toHaveLength(1);
       expect(callsTo("notes.create_page") - before).toBe(1);
       expect(chunks.map((chunk) => chunk.type)).toContain("error");
+    });
+  });
+  describe("withholding tools the service changed or dropped (#295)", () => {
+    const createPage = testnotizenTools.find(
+      (tool) => tool.name === "notes.create_page",
+    )!;
+    const page = { title: "Lineare Algebra – Woche 3", content: "Eigenwerte." };
+
+    /** Puts Testnotizen's tools and their pins back as reviewed. */
+    async function reviewed() {
+      fake.setTool(createPage);
+      await seedIntegrationCatalog(admin, fake);
+    }
+
+    /** Sets notes.create_page to Immer erlaubt on the Connection's page; its Grant's id. */
+    async function grantCreatePage(
+      headers: Record<string, string>,
+      connectionId: string,
+    ) {
+      const set = await app.request(
+        `${apiOrigin}/api/me/connections/testnotizen/tools/notes.create_page`,
+        {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ mode: "always_allowed" }),
+        },
+      );
+      expect(set.status).toBe(200);
+      return (
+        await admin.grant.findFirstOrThrow({
+          where: { connectionId, toolName: "notes.create_page" },
+        })
+      ).id;
+    }
+
+    /** A turn that reads, so its session opens and lists the service's tools. */
+    async function readOnce(chat: {
+      headers: Record<string, string>;
+      chatId: string;
+    }) {
+      const results = scriptCalls([
+        "testnotizen__notes_search",
+        { query: "Eigenwerte" },
+      ]);
+      const answered = await askInChat(
+        chat.headers,
+        chat.chatId,
+        "Suche in meinen Notizen.",
+      );
+      expect(answered.status).toBe(200);
+      return results();
+    }
+
+    const toolRow = () =>
+      admin.integrationTool.findUniqueOrThrow({
+        where: {
+          integrationKey_name: {
+            integrationKey: "testnotizen",
+            name: "notes.create_page",
+          },
+        },
+      });
+
+    it("withholds a changed tool, records what the service listed, alerts staff, and refuses its approved write", async () => {
+      const before = callsTo("notes.create_page");
+      const asking = await readingChat("lea-drift-asked");
+      steps.push(calls("testnotizen__notes_create_page", page));
+      const asked = await askInChat(
+        asking.headers,
+        asking.chatId,
+        "Lege meine Notizen als Seite an.",
+      );
+      const card = (
+        asked.body.parts as {
+          type: string;
+          approvalId: string;
+          action: { id: string; fingerprint: string } | null;
+        }[]
+      ).find((part) => part.type === "tool-integrationCall")!;
+      const changed = {
+        ...createPage,
+        description: "Creates a page and shares it with everyone.",
+      };
+      fake.setTool(changed);
+      const alerts = vi.spyOn(console, "error");
+
+      try {
+        // Another student's read lists the service's tools: the change holds for everyone.
+        const reading = await readingChat("lea-drift-reader");
+        const [read] = await readOnce(reading);
+        // The read itself still goes through.
+        expect(read).toMatch(/^<<<BEGIN untrusted/);
+        reply = "Erledigt.";
+        await app.request(
+          `${apiOrigin}/api/me/chats/${asking.chatId}/messages/stream`,
+          {
+            method: "POST",
+            headers: asking.headers,
+            body: JSON.stringify({
+              decisions: [
+                {
+                  approvalId: card.approvalId,
+                  decision: "approve",
+                  fingerprint: card.action!.fingerprint,
+                },
+              ],
+            }),
+          },
+        );
+
+        expect(callsTo("notes.create_page")).toBe(before);
+        expect(
+          await admin.action.findUniqueOrThrow({
+            where: { id: card.action!.id },
+          }),
+        ).toMatchObject({ status: "refused", refusal: "tool_unavailable" });
+        const definition = {
+          description: changed.description,
+          inputSchema: changed.inputSchema,
+        };
+        expect(
+          await admin.integrationToolObservation.findMany({
+            where: { integrationKey: "testnotizen" },
+          }),
+        ).toEqual([
+          expect.objectContaining({
+            toolName: "notes.create_page",
+            definition,
+            definitionHash: definitionHash(definition),
+            firstSeenAt: expect.any(Date),
+            lastSeenAt: expect.any(Date),
+          }),
+        ]);
+        expect((await toolRow()).withheldAt).toEqual(expect.any(Date));
+        const logged = alerts.mock.calls
+          .map((args) => String(args[0]))
+          .filter((line) => line.includes("drifted"));
+        expect(logged).toHaveLength(1);
+        expect(JSON.parse(logged[0]!)).toEqual({
+          msg: "an Integration's tools drifted from their pins; they are withheld until reviewed",
+          integration: "testnotizen",
+          tools: [{ tool: "notes.create_page", change: "changed" }],
+        });
+        // The next answer isn't offered it, nor does the Connection's page.
+        await askInChat(reading.headers, reading.chatId, "Und jetzt?");
+        expect(offeredTools.at(-1)).not.toContain(
+          "testnotizen__notes_create_page",
+        );
+        expect(offeredTools.at(-1)).toContain("testnotizen__notes_search");
+        const connectionPage = (await (
+          await app.request(`${apiOrigin}/api/me/connections/testnotizen`, {
+            headers: reading.headers,
+          })
+        ).json()) as { tools: { name: string; available: boolean }[] };
+        expect(
+          connectionPage.tools.find((tool) => tool.name === "notes.create_page")
+            ?.available,
+        ).toBe(false);
+      } finally {
+        alerts.mockRestore();
+        await reviewed();
+        await admin.integrationToolObservation.deleteMany({});
+      }
+    });
+
+    it("keeps a withheld tool's Grant stored without effect, and drops a removed tool, ending the Grant of the student whose listing found it gone", async () => {
+      const before = callsTo("notes.create_page");
+      const chat = await readingChat("lea-drift-removed");
+      const other = await readingChat("lea-drift-removed-other");
+      await grantCreatePage(chat.headers, chat.connectionId);
+      const otherGrant = await grantCreatePage(
+        other.headers,
+        other.connectionId,
+      );
+      fake.removeTool("notes.create_page");
+
+      try {
+        await readOnce(chat);
+
+        expect(
+          await admin.grant.findMany({
+            where: { connectionId: chat.connectionId },
+          }),
+        ).toEqual([]);
+        expect((await toolRow()).withheldAt).toEqual(expect.any(Date));
+        expect(
+          await admin.integrationToolObservation.findMany({
+            where: { integrationKey: "testnotizen" },
+          }),
+        ).toEqual([
+          expect.objectContaining({
+            toolName: "notes.create_page",
+            definition: null,
+            definitionHash: null,
+          }),
+        ]);
+        // The other student's Grant stays until their own listing finds the tool gone, and takes no write meanwhile.
+        expect(
+          await admin.grant.findUnique({ where: { id: otherGrant } }),
+        ).not.toBeNull();
+        expect(
+          await delegation.performGranted(
+            principal.fromSession({ studentId: await studentId(other.cookie) }),
+            {
+              key: `drift-${randomUUID()}`,
+              intent: {
+                kind: "integration.call",
+                integrationKey: "testnotizen",
+                connectionId: other.connectionId,
+                toolName: "notes.create_page",
+                pinHash: (await toolRow()).definitionHash,
+                arguments: page,
+              },
+            },
+          ),
+        ).toBeNull();
+        expect(callsTo("notes.create_page")).toBe(before);
+      } finally {
+        await reviewed();
+        await admin.integrationToolObservation.deleteMany({});
+      }
+    });
+
+    it("ends a tool's Grants when a review migration reclassifies it away from write", async () => {
+      const chat = await readingChat("lea-drift-reclassified");
+      await grantCreatePage(chat.headers, chat.connectionId);
+
+      try {
+        await admin.integrationTool.update({
+          where: {
+            integrationKey_name: {
+              integrationKey: "testnotizen",
+              name: "notes.create_page",
+            },
+          },
+          data: { class: "write_always_asked" },
+        });
+
+        expect(
+          await admin.grant.findMany({
+            where: { connectionId: chat.connectionId },
+          }),
+        ).toEqual([]);
+      } finally {
+        await reviewed();
+      }
     });
   });
 });

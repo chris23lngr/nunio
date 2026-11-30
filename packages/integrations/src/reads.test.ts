@@ -147,6 +147,12 @@ const initialized = (id: unknown) =>
     serverInfo: { name: "scripted", version: "1.0.0" },
   });
 
+/** A listing of the one tool the scripted servers' tests read. */
+const listed = (id: unknown) =>
+  result(id, {
+    tools: [{ name: "notes.read", inputSchema: { type: "object" } }],
+  });
+
 /**
  * A Streamable HTTP server whose answers a test scripts per message. A notification gets 202; a GET (an event stream)
  * is held open unanswered. It records each POST's method and when it arrived.
@@ -370,6 +376,7 @@ describe("waiting before a retry", () => {
       if (message.method === "server/discover")
         return { status: 429, headers: { "retry-after": "10" } };
       if (message.method === "initialize") return initialized(message.id);
+      if (message.method === "tools/list") return listed(message.id);
       called += 1;
       return called === 1
         ? "drop"
