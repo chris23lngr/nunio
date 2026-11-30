@@ -339,6 +339,9 @@ model Approval {
   /// approved or denied; null while unanswered.
   decision    String?
   decidedAt   DateTime?
+  /// For an Integration write its Connection's Grant would have covered, the other Connections read before it that made
+  /// it ask (taint, #297): [{ connectionId, integration: { key, name } }]; null when taint didn't cause the ask.
+  taintedBy   Json?
 
   @@unique([actionId, studentId])
   @@index([studentId])
