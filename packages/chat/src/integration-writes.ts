@@ -7,6 +7,7 @@ import type { IntegrationCallPart } from "./parts.js";
 import type { Proposal } from "./proposals.js";
 import type { Turn } from "./turn.js";
 import type { TurnStops } from "./turn-stops.js";
+import { WriteRefused } from "./turn-stops.js";
 
 /** A write tool of a Connection the Chat may use, with its pinned definition and what its card shows. */
 export interface WritableTool extends Omit<ReadableTool, "integration"> {
@@ -17,21 +18,27 @@ export interface WritableTool extends Omit<ReadableTool, "integration"> {
   definitionHash: string;
 }
 
-/** What the student sees of a write taken in the turn on its Connection's Grant, without asking. */
+/** What the student sees of a write the turn took without a card: sent on its Connection's Grant, or refused unsent. */
 export type IntegrationWriteOutput = {
   integration: IntegrationCallPart["integration"];
   tool: IntegrationCallPart["tool"];
-  /** Taken "ohne Nachfrage (Immer erlaubt)". */
-  granted: true;
-  /** Where the gate left it; refused after an Unconfirmed write of the turn, or for a key performed before. */
+  /**
+   * Sent on its Connection's Grant, "ohne Nachfrage (Immer erlaubt)"; false for one nunio refused without sending,
+   * after an Unconfirmed write of the turn or once the turn had no time left for writes.
+   */
+  granted: boolean;
+  /** Where it stands; refused when nothing was sent. */
   outcome: "done" | "failed" | "unconfirmed" | "refused";
 };
 
-/** Whether a stored tool output is a granted Integration write's. */
+/** Whether a stored tool output is an Integration write's taken without a card; a read's output has no `granted`. */
 export function isIntegrationWrite(
   output: unknown,
 ): output is IntegrationWriteOutput {
-  return (output as Partial<IntegrationWriteOutput> | null)?.granted === true;
+  return (
+    typeof (output as Partial<IntegrationWriteOutput> | null)?.granted ===
+    "boolean"
+  );
 }
 
 /** What the model is told of a granted write: its label, nunio's outcome, and the service's fenced answer. */
@@ -129,22 +136,39 @@ export function integrationWriteTools(
       // Counted before it is sent, as a write that throws may have gone out all the same.
       dispatched += 1;
       const key = granted.keyFor(toolCallId);
-      const outcome = await granted.stops.write(
-        () =>
-          granted.delegation.performGranted(granted.p, {
-            key,
-            intent: { kind: "integration.call", ...args },
-          }),
-        // Recorded by the gate: the answer must be saved to show it.
-        (recorded) => recorded !== null,
-      );
+      let outcome: ActionOutcome | null;
+      try {
+        outcome = await granted.stops.write(
+          () =>
+            granted.delegation.performGranted(granted.p, {
+              key,
+              intent: { kind: "integration.call", ...args },
+            }),
+          // Recorded by the gate: the answer must be saved to show it.
+          (recorded) => recorded !== null,
+        );
+      } catch (error) {
+        if (!(error instanceof WriteRefused)) throw error;
+        // The turn sends no further write: nothing went out, and the gate recorded nothing.
+        dispatched -= 1;
+        turn.give(
+          toolCallId,
+          `nunio did not send "${label}" in ${integration.name}: this answer has no time left for writes. Nothing was sent. Tell the student to ask again.`,
+        );
+        performed.set(toolCallId, {
+          input,
+          output: { ...shown, granted: false, outcome: "refused" },
+        });
+        return undefined;
+      }
       if (outcome) {
         turn.give(toolCallId, told(shown, outcome));
         performed.set(toolCallId, {
           input,
           output: {
             ...shown,
-            granted: true,
+            // Refused here only after an Unconfirmed write of the turn: no Grant was used.
+            granted: outcome.status !== "refused",
             outcome:
               outcome.status === "done" ||
               outcome.status === "failed" ||

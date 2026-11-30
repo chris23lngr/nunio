@@ -162,9 +162,9 @@ const Part = z
             .describe("The argument shown first."),
         }),
         granted: z
-          .literal(true)
+          .boolean()
           .describe(
-            "Performed in the answer without asking, on the Connection's Grant (ohne Nachfrage, Immer erlaubt).",
+            "Performed in the answer without asking, on the Connection's Grant (ohne Nachfrage, Immer erlaubt); false for a write nunio refused without sending, after an Unconfirmed write of the answer or once it had no time left for writes.",
           ),
         outcome: z.enum(["done", "failed", "unconfirmed", "refused"]),
       }),
@@ -526,10 +526,13 @@ const stale =
 /** The API function's maximum duration on Vercel: Hobby's maximum, and the project's default. */
 export const functionMaxMs = 300_000;
 /**
- * How long a Chat turn may run. Past it, a turn that wrote is saved cut short; the rest of the function's time is
- * for a write still in flight (the gate's 60 s and recording it) and for saving the answer (ADR-0028).
+ * How long a Chat turn may run (ADR-0028). Past `writesMs` it sends no new write, and a turn that wrote is saved cut
+ * short once a write still out has settled (the gate's 60 s and recording it). Past `answerMs` any turn ends; one
+ * that never wrote records nothing, as when the function stopped it. Each leaves time to save before the function's
+ * maximum.
  */
-export const turnMs = 200_000;
+export const turnLimits = { writesMs: 200_000, answerMs: 270_000 };
+export type TurnLimits = typeof turnLimits;
 
 /**
  * Runs a Chat turn's stream to its end even once the response closed: on Vercel the function may stop then, and a
@@ -709,7 +712,9 @@ async function reportDecisions(
   if (actionIds.some((id) => !id)) return c.json({ error: "gone" }, 404);
   const answerer = await c.get("chatModels").answererFor(p, body.model);
   if (!answerer) return c.json({ error: "model_unavailable" }, 422);
-  const deadline = AbortSignal.timeout(turnMs);
+  const limits = c.get("turnLimits");
+  const writesUntil = AbortSignal.timeout(limits.writesMs);
+  const deadline = AbortSignal.timeout(limits.answerMs);
   const outcomes: { approvalId: string; outcome: string }[] = [];
   let wrote = false;
   for (const [n, d] of body.decisions.entries()) {
@@ -719,7 +724,7 @@ async function reportDecisions(
       proposals[n]!,
       actionIds[n]!,
       d,
-      deadline.aborted,
+      writesUntil.aborted,
     );
     outcomes.push({ approvalId: d.approvalId, outcome: decided.outcome });
     wrote ||= decided.wrote;
@@ -876,7 +881,9 @@ export function registerChatRoutes(routes: OpenAPIHono<AppBindings>) {
       if (reused) return c.json({ error: "conflict" }, 409);
       const answerer = await c.get("chatModels").answererFor(p, body.model);
       if (!answerer) return c.json({ error: "model_unavailable" }, 422);
-      const deadline = AbortSignal.timeout(turnMs);
+      const limits = c.get("turnLimits");
+      const writesUntil = AbortSignal.timeout(limits.writesMs);
+      const deadline = AbortSignal.timeout(limits.answerMs);
       const stream = createUIMessageStream({
         onError: () =>
           "Die Antwort wurde unterbrochen. Bitte versuche es erneut.",
@@ -892,6 +899,7 @@ export function registerChatRoutes(routes: OpenAPIHono<AppBindings>) {
                   .ask(p, id, body.text, answerer, {
                     signal: c.req.raw.signal,
                     ids: { question: body.id, answer: answerId },
+                    writesUntil,
                     deadline,
                     onStep: (step, ms) => {
                       timing[step] = Math.round(ms);

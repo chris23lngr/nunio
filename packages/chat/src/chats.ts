@@ -227,6 +227,51 @@ export function createChats({
           };
         }),
       );
+      // Writes sent on a Grant for an answer not saved: its turn still runs, or was cut off (ADR-0028).
+      const sent = await tx.action.findMany({
+        where: {
+          kind: "integration.call",
+          key: { startsWith: `${chatId}:` },
+          grantId: { not: null },
+        },
+        orderBy: { createdAt: "asc" },
+        select: { key: true, args: true, status: true },
+      });
+      const saved = new Set(
+        (
+          await tx.chatMessage.findMany({
+            where: { id: { in: sent.map((a) => a.key.split(":")[1]!) } },
+            select: { id: true },
+          })
+        ).map((row) => row.id),
+      );
+      const unsaved = sent.filter((a) => !saved.has(a.key.split(":")[1]!));
+      const tools = unsaved.length
+        ? await tx.integrationTool.findMany({
+            where: {
+              integrationKey: {
+                in: unsaved.map(
+                  (a) => (a.args as { integrationKey: string }).integrationKey,
+                ),
+              },
+            },
+            select: {
+              name: true,
+              label: true,
+              integration: { select: { key: true, name: true } },
+            },
+          })
+        : [];
+      const pending = unsaved.map((a) => {
+        const { integrationKey, toolName } = a.args as {
+          integrationKey: string;
+          toolName: string;
+        };
+        const tool = tools.find(
+          (t) => t.integration.key === integrationKey && t.name === toolName,
+        );
+        return `"${tool?.label ?? toolName}" in ${tool?.integration.name ?? integrationKey}: ${a.status}`;
+      });
       // The Courses a Plan includes: not rejected, merged or Archived.
       const courses = await tx.course.findMany({
         where: { status: { in: ["proposed", "accepted"] }, archivedAt: null },
@@ -237,6 +282,7 @@ export function createChats({
         messages,
         courses,
         selected: chat._count.courses + chat._count.sources > 0,
+        pending,
       };
     });
     if (!recent) return null;
@@ -272,9 +318,10 @@ export function createChats({
               ? message.text
               : [
                   message.text,
-                  ...granted.map(
-                    (write) =>
-                      `(You performed "${write.tool.label}" in ${write.integration.name} without asking, as the student always allows it: ${write.outcome}.)`,
+                  ...granted.map((write) =>
+                    write.granted
+                      ? `(You performed "${write.tool.label}" in ${write.integration.name} without asking, as the student always allows it: ${write.outcome}.)`
+                      : `(You called "${write.tool.label}" in ${write.integration.name}, but nunio did not send it.)`,
                   ),
                   ...proposals.map((part) => lines.get(part.key)!),
                   ...starts.map(startLine),
@@ -285,6 +332,8 @@ export function createChats({
       ),
       courses: recent.courses,
       selected: recent.selected,
+      /** Writes sent for an answer of this Chat that isn't saved, as lines for the model. */
+      unsavedWrites: recent.pending,
     };
   }
   /** One line per earlier proposal, by its key: what was proposed, and where its Action stands now. */
@@ -1026,13 +1075,18 @@ export function createChats({
         ids?: { question: string; answer: string };
         /** Called with how long each step took, in milliseconds. */
         onStep?: (step: AskStep, ms: number) => void;
-        /** When the turn must end, even after a write: it is then saved cut short. */
+        /** When the turn sends no new write, and a turn that wrote is saved cut short (ADR-0028). */
+        writesUntil?: AbortSignal;
+        /** When any turn must end; one that never wrote then records nothing. */
         deadline?: AbortSignal;
       } = {},
     ) {
       options.signal?.throwIfAborted();
       // The request stops the turn only until it sends a write; from then on it runs to its end (ADR-0028).
-      const stops = turnStops(options.signal, { stepMs: stepTimeoutMs });
+      const stops = turnStops(options.signal, {
+        stepMs: stepTimeoutMs,
+        writesUntil: options.writesUntil,
+      });
       let started = performance.now();
       const step = (name: AskStep) => {
         const now = performance.now();
@@ -1063,6 +1117,15 @@ export function createChats({
           { role: "assistant", content: turn.answer },
         ]),
         { role: "user", content: context.text },
+        // A turn stopped after a write may still be running: the model must not do its writes again unseen.
+        ...(history.unsavedWrites.length
+          ? [
+              {
+                role: "user" as const,
+                content: `(nunio: for an earlier answer in this Chat that isn't saved yet, you already performed without asking: ${history.unsavedWrites.join("; ")}. Don't do these again unless the student asks for them again.)`,
+              },
+            ]
+          : []),
         { role: "user", content: question },
       ];
       const chunks: UIMessageChunk[] = [];
@@ -1085,6 +1148,12 @@ export function createChats({
           // A step that sent a write is never run again, or the write would be sent twice.
           const sent = dispatched();
           const own = stops.step();
+          // It wrote and its time for writes ran out: it ends here.
+          if (own.signal.aborted) {
+            own.done();
+            cutShort = true;
+            break;
+          }
           const stepped = await retryRateLimited(
             () =>
               delegation.meter(

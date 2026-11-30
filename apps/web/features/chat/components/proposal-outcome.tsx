@@ -222,17 +222,29 @@ const grantedAs: Record<
   refused: { icon: <TriangleAlert />, label: "Nicht möglich", tone: "warning" },
 };
 
+/** A write nunio refused without sending: no Grant was used, so it never reads as Immer erlaubt (ADR-0028). */
+const unsent = {
+  icon: <TriangleAlert />,
+  label: "Nicht gesendet",
+  tone: "warning" as const,
+};
+
 /**
  * A write through a Connection the answer took on its Grant, without a card: its label, Integration, "ohne Nachfrage
- * (Immer erlaubt)", how it went and every argument (#260), so nothing happens out of the student's sight.
+ * (Immer erlaubt)", how it went and every argument (#260), so nothing happens out of the student's sight. One nunio
+ * refused without sending shows as not sent.
  */
 export function GrantedWriteOutcome({ write }: { write: GrantedWrite }) {
-  const { integration, tool, outcome } = write.output;
+  const { integration, tool, outcome, granted } = write.output;
   return (
     <Row
-      {...grantedAs[outcome]}
+      {...(granted ? grantedAs[outcome] : unsent)}
       title={tool.label}
-      meta={`${integration.name} · ohne Nachfrage (Immer erlaubt)`}
+      meta={
+        granted
+          ? `${integration.name} · ohne Nachfrage (Immer erlaubt)`
+          : integration.name
+      }
     >
       <Arguments entries={headlineFirst(write.input, tool.headlineArgument)} />
     </Row>

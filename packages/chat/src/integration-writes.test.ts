@@ -24,8 +24,15 @@ const createPage: WritableTool = {
 };
 
 const p = { kind: "student", studentId: "student-1" } as Principal;
+/** A turn with a step under way, as a write tool is called in one. */
+function stepping(writesUntil?: AbortSignal) {
+  const stops = turnStops(undefined, { stepMs: 60_000, writesUntil });
+  stops.step();
+  return stops;
+}
+
 /** The gate, answering `outcome` for a write its Grant covers and null for any other; with the keys it was offered. */
-function gate(outcome: ActionOutcome | null) {
+function gate(outcome: ActionOutcome | null, stops = stepping()) {
   const offered: string[] = [];
   return {
     offered,
@@ -38,7 +45,7 @@ function gate(outcome: ActionOutcome | null) {
         },
       },
       keyFor: (toolCallId: string) => `chat-1:answer-1:${toolCallId}`,
-      stops: turnStops(undefined, { stepMs: 60_000 }),
+      stops,
     },
   };
 }
@@ -150,5 +157,78 @@ describe("the write tools of a Chat's Connections", () => {
     expect(Object.keys(tools)).toEqual([
       expect.stringMatching(/^testnotizen__notes_create_page_[0-9a-f]{8}$/),
     ]);
+  });
+
+  it("shows a write refused after an Unconfirmed one as not sent, never as taken on its Grant", async () => {
+    const turn = createTurn();
+    const { granted } = gate({
+      status: "refused",
+      actionId: "action-2",
+      reason: "unconfirmed",
+    });
+    const { tools, toolApproval, performed } = integrationWriteTools(
+      turn,
+      new Map(),
+      [createPage],
+      {},
+      granted,
+    );
+
+    await toolApproval.testnotizen__notes_create_page!(
+      { title: "Woche 3" },
+      { toolCallId: "call-1" },
+    );
+
+    expect(
+      await tools.testnotizen__notes_create_page!.execute!(
+        { title: "Woche 3" },
+        execution,
+      ),
+    ).toMatchObject({ granted: false, outcome: "refused" });
+    expect(performed()).toEqual([
+      expect.objectContaining({
+        type: "tool-integrationWrite",
+        input: { title: "Woche 3" },
+        output: expect.objectContaining({ granted: false }),
+      }),
+    ]);
+    expect(turn.modelOutput({ toolCallId: "call-1" }).value).toContain(
+      "an earlier write in this answer could not be confirmed",
+    );
+  });
+
+  it("sends nothing once the turn has no time left for writes, and tells the model so", async () => {
+    const turn = createTurn();
+    const writesUntil = new AbortController();
+    writesUntil.abort();
+    const { offered, granted } = gate(
+      { status: "done", actionId: "action-1", effect: null },
+      stepping(writesUntil.signal),
+    );
+    const { tools, toolApproval, dispatched } = integrationWriteTools(
+      turn,
+      new Map(),
+      [createPage],
+      {},
+      granted,
+    );
+
+    const status = await toolApproval.testnotizen__notes_create_page!(
+      { title: "Woche 3" },
+      { toolCallId: "call-1" },
+    );
+
+    expect(status).toBeUndefined();
+    expect(offered).toEqual([]);
+    expect(dispatched()).toBe(0);
+    expect(
+      await tools.testnotizen__notes_create_page!.execute!(
+        { title: "Woche 3" },
+        execution,
+      ),
+    ).toMatchObject({ granted: false, outcome: "refused" });
+    expect(turn.modelOutput({ toolCallId: "call-1" }).value).toContain(
+      "no time left for writes",
+    );
   });
 });

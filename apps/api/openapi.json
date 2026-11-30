@@ -1653,10 +1653,7 @@
                   },
                   "granted": {
                     "type": "boolean",
-                    "enum": [
-                      true
-                    ],
-                    "description": "Performed in the answer without asking, on the Connection's Grant (ohne Nachfrage, Immer erlaubt)."
+                    "description": "Performed in the answer without asking, on the Connection's Grant (ohne Nachfrage, Immer erlaubt); false for a write nunio refused without sending, after an Unconfirmed write of the answer or once it had no time left for writes."
                   },
                   "outcome": {
                     "type": "string",

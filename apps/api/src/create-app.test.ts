@@ -8556,6 +8556,7 @@ describe("an Agent's form", () => {
             title: "Klausur Statistik",
             course: null,
             action: null,
+            write: null,
             shortMinutes: null,
             run: {
               id: a.runId,
@@ -15481,6 +15482,27 @@ describe("a Chat reading through its Connections (#291)", () => {
           ).json()) as { unconfirmed: unknown[] }
         ).unconfirmed;
 
+      /** The Inbox's Interventions about one Action, as the student sees them. */
+      const interventionsAbout = async (
+        headers: Record<string, string>,
+        actionId: string,
+      ) => {
+        const inbox = await app.request(`${apiOrigin}/api/me/inbox`, {
+          headers,
+        });
+        expect(inbox.status).toBe(200);
+        const { interventions } = (await inbox.json()) as {
+          interventions: { id: string; kind: string; write: unknown }[];
+        };
+        const ids = (
+          await admin.intervention.findMany({
+            where: { dedupeKey: { endsWith: `:${actionId}` } },
+            select: { id: true },
+          })
+        ).map((row) => row.id);
+        return interventions.filter((i) => ids.includes(i.id));
+      };
+
       const resolve = (
         headers: Record<string, string>,
         actionId: string,
@@ -15633,6 +15655,29 @@ describe("a Chat reading through its Connections (#291)", () => {
           },
         ]);
 
+        // The Inbox raises one Intervention for it, naming the write and leading to its Chat.
+        expect(await interventionsAbout(chat.headers, actions[0]!.id)).toEqual([
+          expect.objectContaining({
+            kind: "unconfirmed",
+            title: "Seite anlegen",
+            action: null,
+            write: expect.objectContaining({
+              tool: expect.objectContaining({ label: "Seite anlegen" }),
+              integration: expect.objectContaining({ name: "Testnotizen" }),
+              chatId: chat.chatId,
+            }),
+          }),
+        ]);
+        // Disconnect shreds its arguments, as it deletes the Connection and its key; the write stays to resolve.
+        await admin.connection.delete({ where: { id: chat.connectionId } });
+        expect(await unconfirmedIn(chat)).toEqual([
+          expect.objectContaining({
+            actionId: actions[0]!.id,
+            tool: expect.objectContaining({ label: "Seite anlegen" }),
+            arguments: null,
+          }),
+        ]);
+
         expect(
           (await resolve(chat.headers, actions[0]!.id, "happened")).status,
         ).toBe(200);
@@ -15714,6 +15759,165 @@ describe("a Chat reading through its Connections (#291)", () => {
             .status,
         ).toBe("failed");
         expect(await unconfirmedIn(chat)).toEqual([]);
+      });
+
+      it("raises an Inbox Intervention for a Chat's write whose Approval expired, leading to its Chat", async () => {
+        const chat = await readingChat("lea-asked-expired");
+        const { parts } = await askToWrite(chat, [
+          "testnotizen__notes_create_page",
+          pageTitled("Woche 1"),
+        ]);
+        const card = parts.find(
+          (part) => part.type === "tool-integrationCall",
+        )!;
+        // As approving it too late leaves it.
+        await admin.action.update({
+          where: { id: card.action!.id },
+          data: { status: "refused", refusal: "approval_expired" },
+        });
+
+        expect(await interventionsAbout(chat.headers, card.action!.id)).toEqual(
+          [
+            expect.objectContaining({
+              kind: "approval_expired",
+              title: "Seite anlegen",
+              action: null,
+              write: expect.objectContaining({ chatId: chat.chatId }),
+            }),
+          ],
+        );
+      });
+
+      it("cuts a turn that wrote short once its time for writes ran out, saving it with the write", async () => {
+        const timed = createApp({
+          ...appDeps,
+          turnLimits: { writesMs: 1_000, answerMs: 60_000 },
+        });
+        const chat = await readingChat("lea-granted-late");
+        await setMode(chat.headers, "notes.create_page", "always_allowed");
+        fake.script("notes.create_page", { kind: "delay", ms: 2_000 });
+        steps.push(
+          calls("testnotizen__notes_create_page", pageTitled("Woche 1")),
+          says("Nie gesagt."),
+        );
+        prompts.length = 0;
+
+        const committed = committedIn(await sseChunks(await send(timed, chat)));
+
+        // The write still out settled; the step after it never ran.
+        expect(prompts).toHaveLength(1);
+        expect(
+          committed.parts.filter(
+            (part) => part.type === "tool-integrationWrite",
+          ),
+        ).toEqual([
+          expect.objectContaining({
+            output: expect.objectContaining({ granted: true, outcome: "done" }),
+          }),
+        ]);
+        expect(committed.parts.at(-1)).toEqual({
+          type: "text",
+          text: cutShort,
+        });
+        steps.length = 0;
+      });
+
+      it("lets a turn that never wrote run past the time for writes, sending no write then", async () => {
+        const timed = createApp({
+          ...appDeps,
+          turnLimits: { writesMs: 300, answerMs: 60_000 },
+        });
+        const chat = await readingChat("lea-granted-no-time");
+        await setMode(chat.headers, "notes.create_page", "always_allowed");
+        const before = callsTo("notes.create_page");
+        fake.script("notes.search", { kind: "delay", ms: 1_000 });
+        steps.push(
+          calls("testnotizen__notes_search", { query: "Woche" }),
+          calls("testnotizen__notes_create_page", pageTitled("Woche 1")),
+          says("Ich konnte die Seite nicht mehr anlegen."),
+        );
+        prompts.length = 0;
+
+        const committed = committedIn(await sseChunks(await send(timed, chat)));
+
+        expect(callsTo("notes.create_page") - before).toBe(0);
+        expect(
+          committed.parts.find((part) => part.type === "tool-integrationWrite"),
+        ).toMatchObject({
+          output: { granted: false, outcome: "refused" },
+        });
+        expect(toolResults(prompts[2]).at(-1)).toContain(
+          "no time left for writes",
+        );
+        expect(committed.parts.at(-1)).toEqual({
+          type: "text",
+          text: "Ich konnte die Seite nicht mehr anlegen.",
+        });
+      });
+
+      it("tells the next turn what an answer not saved yet already wrote, so a quick retry doesn't write it again unseen", async () => {
+        const chat = await readingChat("lea-granted-unsaved");
+        await setMode(chat.headers, "notes.create_page", "always_allowed");
+        const { answerId } = await askToWrite(chat, [
+          "testnotizen__notes_create_page",
+          pageTitled("Woche 1"),
+        ]);
+        // As while that turn, stopped after its write, is still running on the server.
+        await admin.chatMessage.delete({ where: { id: answerId } });
+        prompts.length = 0;
+
+        await askInChat(chat.headers, chat.chatId, "Lege die Seite an.");
+
+        expect(JSON.stringify(prompts[0])).toContain(
+          'isn\'t saved yet, you already performed without asking: \\"Seite anlegen\\" in Testnotizen: done',
+        );
+      });
+
+      it("leaves an approved write to reconcile once the turn's time for writes ran out, sending nothing", async () => {
+        const timed = createApp({
+          ...appDeps,
+          turnLimits: { writesMs: 1, answerMs: 60_000 },
+        });
+        const chat = await readingChat("lea-asked-late");
+        const { parts } = await askToWrite(chat, [
+          "testnotizen__notes_create_page",
+          pageTitled("Woche 1"),
+        ]);
+        const card = parts.find(
+          (part) => part.type === "tool-integrationCall",
+        )!;
+        const before = callsTo("notes.create_page");
+        prompts.length = 0;
+
+        await sseChunks(
+          await timed.request(
+            `${apiOrigin}/api/me/chats/${chat.chatId}/messages/stream`,
+            {
+              method: "POST",
+              headers: chat.headers,
+              body: JSON.stringify({
+                decisions: [
+                  {
+                    approvalId: card.approvalId,
+                    decision: "approve",
+                    fingerprint: card.action!.fingerprint,
+                  },
+                ],
+              }),
+            },
+          ),
+        );
+
+        expect(callsTo("notes.create_page") - before).toBe(0);
+        const action = await admin.action.findUniqueOrThrow({
+          where: { id: card.action!.id },
+          include: { approval: true },
+        });
+        expect([action.status, action.approval?.decision]).toEqual([
+          "awaiting_approval",
+          "approved",
+        ]);
+        expect(toolResults(prompts[0])[0]).toContain("still performing it");
       });
     });
   });
