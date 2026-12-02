@@ -2,7 +2,7 @@
 
 import { Button } from "@nunio/ui/components/button/button";
 import { Checkbox } from "@nunio/ui/components/checkbox/checkbox";
-import { LoaderCircle } from "lucide-react";
+import { LoaderCircle, Lock } from "lucide-react";
 import Image from "next/image";
 import { useId, useState } from "react";
 import type { IntegrationProposal } from "../api/chat-queries";
@@ -60,11 +60,26 @@ export const headlineFirst = (
 };
 
 /**
+ * What a reply or forward will send that its arguments don't say, derived from the original: shown first, as the
+ * student approves the exact message (#263). Empty lists are left out.
+ */
+const derived = (
+  mail: NonNullable<IntegrationProposal["action"]>["mail"],
+  args: Record<string, unknown>,
+): [string, unknown][] =>
+  mail
+    ? Object.entries(mail).filter(
+        ([label, value]) =>
+          !(label in args) && !(Array.isArray(value) && value.length === 0),
+      )
+    : [];
+
+/**
  * A write through a Connection, asked at the composer (artboard 5A with 5B's checkbox): the Integration, nunio's label
  * and every argument of the exact Action (ADR-0010), the headline argument first, one of a batch. A grantable write
  * offers "künftig immer erlauben", which approves it and sets the tool to Immer erlaubt (#260). One that is Immer
  * erlaubt but asked because the Chat read other Integrations says so instead (taint, #297); a write that always asks
- * never does.
+ * never does. Sending mail always asks, says so with a lock, and is approved with "Senden".
  */
 export function IntegrationApprovalCard({
   proposal,
@@ -82,6 +97,8 @@ export function IntegrationApprovalCard({
   onDecide: (decision: Decision) => void;
 }) {
   const { integration, tool } = proposal;
+  const sends = integration.key === "email";
+  const args = proposal.action?.arguments ?? {};
   const taintedBy = tool.grantable ? (proposal.action?.taintedBy ?? []) : [];
   // Asked though Immer erlaubt, a tainted write offers no grant.
   const offersAlways = tool.grantable && !taintedBy.length;
@@ -122,17 +139,23 @@ export function IntegrationApprovalCard({
             }
           >
             {busy && <LoaderCircle className="motion-safe:animate-spin" />}
-            {busy ? "Wird gespeichert …" : "Annehmen"}
+            {busy ? "Wird gespeichert …" : sends ? "Senden" : "Annehmen"}
           </Button>
         </>
       }
     >
       <Arguments
-        entries={headlineFirst(
-          proposal.action?.arguments ?? {},
-          tool.headlineArgument,
-        )}
+        entries={[
+          ...derived(proposal.action?.mail ?? null, args),
+          ...headlineFirst(args, tool.headlineArgument),
+        ]}
       />
+      {sends && (
+        <p className="flex items-center gap-1.5 pt-1 text-sm text-base-600">
+          <Lock aria-hidden className="size-3.5 shrink-0 text-base-500" />
+          Vor dem Senden einer Mail fragt nunio immer.
+        </p>
+      )}
       {taintedBy.length > 0 && (
         <p className="pt-1 text-sm text-base-600">
           Normalerweise „Immer erlaubt“. nunio fragt diesmal, weil dieser Chat

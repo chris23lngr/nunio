@@ -2380,6 +2380,42 @@
                       ]
                     },
                     "description": "The Integrations, by name, whose content the Chat read before this write, which made it ask though the tool is Immer erlaubt; null for a Connection Disconnected before it was asked; empty when that didn't cause the ask."
+                  },
+                  "mail": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "to": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "cc": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "subject": {
+                        "type": "string"
+                      },
+                      "attachments": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "required": [
+                      "to",
+                      "cc",
+                      "subject",
+                      "attachments"
+                    ],
+                    "description": "For an Email reply or forward awaiting the student: what it will send beyond its arguments, derived from the original as when it is sent (recipients, subject, the attachments a forward carries). Null otherwise, or when the original can't be read now."
                   }
                 },
                 "required": [
@@ -2389,7 +2425,8 @@
                   "status",
                   "decision",
                   "arguments",
-                  "taintedBy"
+                  "taintedBy",
+                  "mail"
                 ],
                 "description": "The Action the student is asked to approve; null if it could not be asked."
               }
