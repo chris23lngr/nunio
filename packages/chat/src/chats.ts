@@ -473,6 +473,7 @@ export function createChats({
                   tools: {
                     where: {
                       class: { in: ["read", "write", "write_always_asked"] },
+                      withheldAt: null,
                     },
                     orderBy: { name: "asc" },
                   },

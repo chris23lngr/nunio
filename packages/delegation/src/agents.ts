@@ -113,10 +113,11 @@ const agentToolClasses = ["read", "write", "write_always_asked"];
 export const isAgentTool = (tool: { class: string; chatOnly: boolean }) =>
   agentToolClasses.includes(tool.class) && !tool.chatOnly;
 
-/** `isAgentTool` as a query on the catalog's tools. */
+/** `isAgentTool` as a query on the catalog's tools, leaving out one withheld until reviewed (#295). */
 const agentToolWhere = {
   class: { in: agentToolClasses },
   chatOnly: false,
+  withheldAt: null,
 };
 
 /** The Plan's time zone, which an Agent's trigger is in. */

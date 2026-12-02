@@ -21,7 +21,12 @@ import {
 import { emailConnection } from "./email/connection.js";
 import { writeEmail } from "./email/writes.js";
 import { publicFetch } from "./public-fetch.js";
-import { connect, SignInRefused } from "./reads.js";
+import {
+  connect,
+  offeredTools,
+  SignInRefused,
+  TOOL_UNAVAILABLE_TEXT,
+} from "./reads.js";
 import type { ToolResult } from "./shape.js";
 import { shapeError, shapeResult } from "./shape.js";
 
@@ -41,7 +46,12 @@ const ANSWER_TIMEOUT_MS = 5 * 60_000;
 const CLOSE_TIMEOUT_MS = 5_000;
 
 /** Why nunio failed a write: the only failure it stores. The service's own text goes to the model alone. */
-export type WriteFailure = "service_error" | "not_sent" | "needs_reconnection";
+export type WriteFailure =
+  | "service_error"
+  | "not_sent"
+  | "needs_reconnection"
+  /** The server's listing drifted from the tool's pin, or dropped it (#295). */
+  | "tool_unavailable";
 
 const failed = (
   detail: WriteFailure,
@@ -179,16 +189,20 @@ interface WriteOptions {
   answerTimeoutMs?: number;
 }
 
-/** Logs a fault, such as missing master keys or a database error, to be fixed; nothing was sent. */
+/**
+ * Logs a fault, such as missing master keys or a database error, to be fixed; nothing was sent. Only its name and
+ * code: a message may quote what the server sent.
+ */
 function logUnexpected(error: unknown) {
-  if (!expected(error))
-    console.error(
-      JSON.stringify({
-        msg: "an Integration write could not be opened",
-        error: error instanceof Error ? error.name : typeof error,
-        message: error instanceof Error ? error.message : undefined,
-      }),
-    );
+  if (expected(error)) return;
+  const code = (error as { code?: unknown } | null)?.code;
+  console.error(
+    JSON.stringify({
+      msg: "an Integration write could not be opened",
+      error: error instanceof Error ? error.name : typeof error,
+      ...((typeof code === "string" || typeof code === "number") && { code }),
+    }),
+  );
 }
 
 /**
@@ -197,7 +211,8 @@ function logUnexpected(error: unknown) {
  * the call runs on to its own answer or `ANSWER_TIMEOUT_MS`, then its client and connections are let go.
  *
  * A 401 means the service applied nothing, so the token is refreshed once and the write tried again. A 401 after
- * that, a refused refresh or a 403 `insufficient_scope` sets Needs reconnection.
+ * that, a refused refresh or a 403 `insufficient_scope` sets Needs reconnection. Opening the session lists the
+ * server's tools against the pins; a tool nunio doesn't offer of them is never called (#295).
  */
 export async function callMcpWrite(
   access: McpAccess,
@@ -218,7 +233,7 @@ export async function callMcpWrite(
   let server = await loaded(() => access.server());
   for (let refreshed = false; ; refreshed = true) {
     if ("status" in server) return server;
-    const outcome = await writeOnce(server, toolName, args, options);
+    const outcome = await writeOnce(access, server, toolName, args, options);
     if (!("refused" in outcome)) return outcome;
     if (outcome.refused === "unauthorized" && !refreshed) {
       // The gate gave up meanwhile: the write is recorded as not sent, so it must not go out later.
@@ -234,6 +249,7 @@ export async function callMcpWrite(
 
 /** One attempt at a write with `server`'s token; a refused sign-in is handed back to `callMcpWrite`. */
 async function writeOnce(
+  access: Pick<McpAccess, "offered">,
   server: McpServer,
   toolName: string,
   args: Record<string, unknown>,
@@ -247,13 +263,14 @@ async function writeOnce(
     ...(allowed && { allowed }),
   });
   const guard = guardedSend(transport, signal);
+  const until = Date.now() + WRITE_TIMEOUT_MS;
   let client: MCPClient;
   try {
     client = await connect(server, {
       fakes,
       timeoutMs: CONNECT_TIMEOUT_MS,
       signal,
-      until: Date.now() + WRITE_TIMEOUT_MS,
+      until,
       send: guard.send,
     });
   } catch (error) {
@@ -270,10 +287,23 @@ async function writeOnce(
     ]);
     await transport.destroy().catch(() => {});
   };
+  let offered: Set<string>;
+  try {
+    offered = await offeredTools(client, access, { signal, until });
+  } catch (error) {
+    void release();
+    if (signal.aborted) return notSent();
+    logUnexpected(error);
+    return sessionFailure(error);
+  }
   // The gate gave up while the session opened: the call is never made.
   if (signal.aborted) {
     void release();
     return notSent();
+  }
+  if (!offered.has(toolName)) {
+    void release();
+    return failed("tool_unavailable", TOOL_UNAVAILABLE_TEXT);
   }
   // Not the gate's signal: the call is never cancelled because the gate stopped waiting.
   const call = client.callTool({
