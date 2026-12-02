@@ -149,8 +149,12 @@ describe("email.send", () => {
     expect(copies).toEqual([]);
     expect(copy!.flags).toContain("\\Seen");
     expect(header(copy!.source, "Message-ID")).toBe(messageId);
-    // The same bytes: the delivered mail only gains the server's trace headers above them.
-    expect(delivered!.source.endsWith(copy!.source)).toBe(true);
+    // The same bytes: the delivered mail only gains the server's trace headers above them, and SMTP takes the last
+    // line break as part of its end of data.
+    const sent = delivered!.source.slice(
+      delivered!.source.indexOf(`From: ${student.address}`),
+    );
+    expect(sent.trimEnd()).toBe(copy!.source.trimEnd());
   });
 
   it("APPENDs no copy for a provider that files its own", async () => {
