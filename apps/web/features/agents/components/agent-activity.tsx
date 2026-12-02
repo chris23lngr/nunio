@@ -27,10 +27,14 @@ import {
   timeOf,
   usd,
 } from "../activity-wording";
-import { decideRunApproval } from "../api/activity-mutations";
+import { decideRunApproval, resolveRunWrite } from "../api/activity-mutations";
 import type { ActivityRun, VerlaufEntry } from "../api/activity-queries";
 import { agentRunListQueries, agentRunQueries } from "../api/activity-queries";
 import { RunApprovalCard } from "./run-approval-card";
+import {
+  RunIntegrationApprovalCard,
+  RunUnconfirmedWriteCard,
+} from "./run-write-cards";
 
 /** A Run's badge; in the list hidden when simply done, in the Status stat card always shown. */
 function Badge({
@@ -95,9 +99,11 @@ function RunDetail({
   runId: string;
 }) {
   const query = useQuery(agentRunQueries(apiOrigin, agentId, runId));
+  const queryClient = useQueryClient();
   const decide = useMutation(
-    decideRunApproval(apiOrigin, agentId, useQueryClient()),
+    decideRunApproval(apiOrigin, agentId, queryClient),
   );
+  const resolve = useMutation(resolveRunWrite(apiOrigin, agentId, queryClient));
   const run = query.data;
   if (!run)
     return query.error ? (
@@ -144,7 +150,10 @@ function RunDetail({
           </p>
         )}
       </section>
-      {(run.approvals.length > 0 || decide.error) && (
+      {(run.approvals.length > 0 ||
+        run.unconfirmed.length > 0 ||
+        decide.error ||
+        resolve.error) && (
         <section aria-labelledby={`${runId}-freigaben`}>
           <h2
             id={`${runId}-freigaben`}
@@ -152,20 +161,40 @@ function RunDetail({
           >
             Freigaben
           </h2>
-          {decide.error && (
+          {(decide.error ?? resolve.error) && (
             <p role="alert" className="mt-3 text-sm text-warning-700">
-              {decide.error.message}
+              {(decide.error ?? resolve.error)!.message}
             </p>
           )}
           <div className="mt-3 flex flex-col gap-4">
-            {run.approvals.map((approval) => (
-              <RunApprovalCard
-                key={approval.actionId}
-                approval={approval}
-                busy={decide.isPending}
-                onDecide={(decision) => decide.mutate({ approval, decision })}
+            {/* What stopped the Run comes first: the student resolves it before anything else (ADR-0028). */}
+            {run.unconfirmed.map((write) => (
+              <RunUnconfirmedWriteCard
+                key={write.actionId}
+                write={write}
+                busy={resolve.isPending}
+                onResolve={(resolution) =>
+                  resolve.mutate({ actionId: write.actionId, resolution })
+                }
               />
             ))}
+            {run.approvals.map((approval) =>
+              approval.write ? (
+                <RunIntegrationApprovalCard
+                  key={approval.actionId}
+                  approval={{ ...approval, write: approval.write }}
+                  busy={decide.isPending}
+                  onDecide={(decision) => decide.mutate({ approval, decision })}
+                />
+              ) : approval.action ? (
+                <RunApprovalCard
+                  key={approval.actionId}
+                  approval={{ ...approval, action: approval.action }}
+                  busy={decide.isPending}
+                  onDecide={(decision) => decide.mutate({ approval, decision })}
+                />
+              ) : null,
+            )}
           </div>
         </section>
       )}

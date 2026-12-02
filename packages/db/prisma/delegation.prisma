@@ -249,6 +249,9 @@ model RunStep {
   derivedFrom       String[] @default([])
   /// The Connections it was drawn from, sealed after the Sources in wrapping order (#266).
   derivedFromConnections String[] @default([])
+  /// Every Connection the Run read up to this step, directly or in a record that lists it: Grants on any other one don't
+  /// apply to the step's writes (taint, ADR-0026).
+  connectionsRead   String[] @default([])
   /// Its Action calls in order, each the Action the gate performs under `runId:step:call`, or why none was asked.
   calls             Json?
   /// The handles the step's tools gave out so far, such as O1 or B1, which later steps name work and blocks by.

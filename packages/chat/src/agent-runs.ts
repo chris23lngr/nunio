@@ -61,6 +61,8 @@ import {
   maxReadsPerRun,
   unavailableLine,
 } from "./integration-reads.js";
+import type { RunWritableTool } from "./integration-writes.js";
+import { runWriteTools } from "./integration-writes.js";
 import type { ChatPart } from "./parts.js";
 import { retryRateLimited } from "./retry.js";
 import type { ReadCall, StoredCall } from "./run-actions.js";
@@ -74,6 +76,7 @@ import {
   resultOf,
   sendsNotice,
   startsArtifact,
+  writeArgumentsId,
   writesBriefing,
 } from "./run-actions.js";
 import { searchTool } from "./search.js";
@@ -147,13 +150,14 @@ async function unavailableOf(tx: Transaction, snapshot: ConnectionTools) {
 }
 
 /**
- * The read tools a Run's step offers: those it started with on, of its Connections that are still Connected through
- * an offered Integration. Email's search names only the folders the student picked.
+ * The read and write tools a Run's step offers: those it started with on, of its Connections that are still Connected
+ * through an offered Integration, never a Chat-only one. Email's search names only the folders the student picked.
+ * Email's writes come with their own ticket (#299).
  */
-async function readableToolsOf(
+async function connectionToolsOf(
   tx: Transaction,
   snapshot: ConnectionTools,
-): Promise<ReadableTool[]> {
+): Promise<{ readable: ReadableTool[]; writable: RunWritableTool[] }> {
   const connections = await tx.connection.findMany({
     where: {
       id: { in: snapshot.map((c) => c.connectionId) },
@@ -170,20 +174,28 @@ async function readableToolsOf(
           name: true,
           kind: true,
           tools: {
-            where: { class: "read", chatOnly: false },
+            where: {
+              class: { in: ["read", "write", "write_always_asked"] },
+              chatOnly: false,
+            },
             orderBy: { name: "asc" },
           },
         },
       },
     },
   });
-  return connections.flatMap(({ id, folders, integration }) => {
+  const tools = connections.flatMap(({ id, folders, integration }) => {
     const on = snapshot.find((c) => c.connectionId === id)?.tools ?? [];
     return integration.tools
-      .filter((tool) => on.includes(tool.name))
+      .filter(
+        (tool) =>
+          on.includes(tool.name) &&
+          (integration.kind !== "email" || tool.class === "read"),
+      )
       .map((tool) => {
         const definition = tool.definition as ReadableTool["definition"];
         return {
+          read: tool.class === "read",
           connectionId: id,
           integration: { key: integration.key, name: integration.name },
           name: tool.name,
@@ -192,9 +204,16 @@ async function readableToolsOf(
             { kind: integration.kind, folders },
             { name: tool.name, definition },
           ),
+          definitionHash: tool.definitionHash,
         };
       });
   });
+  return {
+    readable: tools.flatMap(({ read, definitionHash: _, ...tool }) =>
+      read ? [tool] : [],
+    ),
+    writable: tools.flatMap(({ read, ...tool }) => (read ? [] : [tool])),
+  };
 }
 
 /**
@@ -599,7 +618,7 @@ export function createAgentRuns({
         });
         const readsMade = readsIn(readEvents);
         const snapshot = (run.connectionTools as ConnectionTools | null) ?? [];
-        const readable = await readableToolsOf(tx, snapshot);
+        const { readable, writable } = await connectionToolsOf(tx, snapshot);
         const unavailable = await unavailableOf(tx, snapshot);
         // Connections an earlier step's event already flagged: the Verlauf names each once per Run.
         const flagged = new Set(
@@ -631,6 +650,7 @@ export function createAgentRuns({
           started,
           readsMade,
           readable,
+          writable,
           unavailable,
           flagged,
         };
@@ -647,6 +667,7 @@ export function createAgentRuns({
         started,
         readsMade,
         readable,
+        writable,
         unavailable,
         flagged,
       } = loaded;
@@ -688,7 +709,7 @@ export function createAgentRuns({
         made: readsMade,
         by: "a Run",
       });
-      const tools = {
+      const toolsOffered = {
         searchMaterial: searchTool(
           turn,
           reader,
@@ -730,6 +751,9 @@ export function createAgentRuns({
         ...capabilityTools(held),
         ...reads.tools,
       };
+      // Its writes are Actions: handed back by the step, then performed by the gate under `runId:step:call`.
+      const writes = runWriteTools(writable, toolsOffered);
+      const tools = { ...toolsOffered, ...writes.tools };
       const called = (previous?.calls as StoredCall[] | null) ?? [];
       const results: ModelMessage[] = called.length
         ? [
@@ -845,6 +869,41 @@ export function createAgentRuns({
             output: result.output,
           }) as RunStepPart,
       );
+      const answered = stepped.value.finishReason === "stop";
+      // Read in order, so a block created by one call keeps its handle for the next; an answer acts on nothing.
+      const calls: ReadCall[] = [];
+      if (!answered)
+        for (const call of stepped.value.actionCalls) {
+          const write = writes.named.get(call.toolName);
+          if (!write) {
+            calls.push(
+              await readCall(
+                turn,
+                { plan, reader, p, timeZone, courses: context.courses },
+                call,
+              ),
+            );
+            continue;
+          }
+          // The step holds what would be written through the Connection, so it is sealed under its key too.
+          turn.connections.add(write.connectionId);
+          calls.push({
+            toolCallId: call.toolCallId,
+            toolName: call.toolName,
+            writeDraft: {
+              integrationKey: write.integration.key,
+              connectionId: write.connectionId,
+              toolName: write.name,
+              pinHash: write.definitionHash,
+              label: write.label,
+              integrationName: write.integration.name,
+              arguments:
+                call.input && typeof call.input === "object"
+                  ? (call.input as Record<string, unknown>)
+                  : {},
+            },
+          });
+        }
       // A step's text may restate anything read before it, so it goes with every Source and Connection read so far.
       const derivedFrom = [
         ...new Set([...(run.steps.at(-1)?.derivedFrom ?? []), ...turn.sources]),
@@ -853,6 +912,13 @@ export function createAgentRuns({
         ...new Set([
           ...(run.steps.at(-1)?.derivedFromConnections ?? []),
           ...turn.connections,
+        ]),
+      ];
+      // What the Run read so far, kept for the whole Run: Grants on other Connections don't apply to its writes.
+      const connectionsRead = [
+        ...new Set([
+          ...(run.steps.at(-1)?.connectionsRead ?? []),
+          ...turn.connectionsRead,
         ]),
       ];
       // What the step read, for the Verlauf: ids only, since names are looked up when shown.
@@ -878,18 +944,6 @@ export function createAgentRuns({
         ],
         sourceIds: [...turn.sources],
       };
-      const answered = stepped.value.finishReason === "stop";
-      // Read in order, so a block created by one call keeps its handle for the next; an answer acts on nothing.
-      const calls: ReadCall[] = [];
-      if (!answered)
-        for (const call of stepped.value.actionCalls)
-          calls.push(
-            await readCall(
-              turn,
-              { plan, reader, p, timeZone, courses: context.courses },
-              call,
-            ),
-          );
       const stored = await withOwner(db, p, async (tx) => {
         // Serialised with ending the Run: a step that returns after the Run ended keeps nothing.
         await tx.$executeRaw`SELECT 1 FROM "run" WHERE "id" = ${runId} FOR UPDATE`;
@@ -921,7 +975,34 @@ export function createAgentRuns({
         );
         // A Notice's or Briefing's text is the model's own and may restate what it read, so it is sealed like the transcript.
         const kept: StoredCall[] = [];
-        for (const call of calls) {
+        for (const [i, call] of calls.entries()) {
+          if ("writeDraft" in call) {
+            const { writeDraft, ...rest } = call;
+            const { arguments: toolArguments, ...write } = writeDraft;
+            const sealed = await derived.seal(
+              tx,
+              writeArgumentsId(runId, n, i + 1),
+              derivedFrom,
+              JSON.stringify(toolArguments),
+              derivedFromConnections,
+            );
+            if (!sealed) return goneNow();
+            kept.push({
+              ...rest,
+              write: {
+                ...write,
+                arguments: {
+                  content: Buffer.from(sealed.content).toString("base64"),
+                  contentKey: sealed.contentKey
+                    ? Buffer.from(sealed.contentKey).toString("base64")
+                    : null,
+                  derivedFrom: sealed.derivedFrom,
+                  derivedFromConnections,
+                },
+              },
+            });
+            continue;
+          }
           if ("noticeText" in call) {
             const { noticeText, ...rest } = call;
             const text = await derived.seal(
@@ -984,6 +1065,7 @@ export function createAgentRuns({
             transcriptKey: transcript.contentKey,
             derivedFrom,
             derivedFromConnections,
+            connectionsRead,
             calls: kept as object[],
             handles: turn.handled(),
             citations: [...turn.citations],
@@ -1010,15 +1092,16 @@ export function createAgentRuns({
 
     /**
      * Performs step `n`'s Action calls through the gate, in order, each under the key `runId:n:call`, so a repeat
-     * returns what the gate recorded and never acts twice. Stops at an Unconfirmed one: only the student resolves it,
-     * and the Run acts on nothing after it.
+     * returns what the gate recorded and never acts twice. A write through a Connection goes with every Connection the
+     * Run read so far (taint). Stops at an Unconfirmed one: only the student resolves it, and the Run acts on nothing
+     * after it.
      */
     async act(runId: string, n: number): Promise<{ unconfirmed: boolean }> {
       const p = principal.fromRun(runId);
       const step = await withOwner(db, p, (tx) =>
         tx.runStep.findUniqueOrThrow({
           where: { runId_n: { runId, n } },
-          select: { calls: true, studentId: true },
+          select: { calls: true, studentId: true, connectionsRead: true },
         }),
       );
       // Each call's outcome goes into the Verlauf once the gate decided it; a repeat writes nothing twice.
@@ -1045,6 +1128,65 @@ export function createAgentRuns({
         }
         if (writesBriefing(call)) {
           await writeBriefing({ runId, studentId: step.studentId }, n, i, call);
+          continue;
+        }
+        if ("write" in call) {
+          const {
+            arguments: sealed,
+            label: _,
+            integrationName: __,
+            ...plain
+          } = call.write;
+          // Opened only to perform it; gone with its Connection, nothing is asked.
+          const opened = await withOwner(db, p, (tx) =>
+            derived.open(
+              tx,
+              writeArgumentsId(runId, n, i + 1),
+              sealedOf(
+                Uint8Array.from(Buffer.from(sealed.content, "base64")),
+                sealed.contentKey === null
+                  ? null
+                  : Uint8Array.from(Buffer.from(sealed.contentKey, "base64")),
+                sealed.derivedFrom,
+                sealed.derivedFromConnections ?? [],
+              ),
+            ),
+          );
+          const named = {
+            kind: "integration.call",
+            workId: null,
+            start: null,
+            end: null,
+          };
+          if (opened.text === null) {
+            await record(i, {
+              capability: call.toolName,
+              actionId: null,
+              ...named,
+              outcome: "refused",
+              refusal: "not_owner",
+              brokenPreferences: [],
+            });
+            continue;
+          }
+          const outcome = await delegation.perform(p, {
+            key: `${runId}:${n}:${i + 1}`,
+            intent: {
+              kind: "integration.call",
+              ...plain,
+              arguments: JSON.parse(opened.text),
+            },
+            connectionsRead: step.connectionsRead,
+          });
+          await record(i, {
+            capability: call.toolName,
+            actionId: outcome.actionId,
+            ...named,
+            outcome: outcome.status,
+            refusal: outcome.status === "refused" ? outcome.reason : null,
+            brokenPreferences: [],
+          });
+          if (outcome.status === "unconfirmed") return { unconfirmed: true };
           continue;
         }
         if (!("intent" in call)) {

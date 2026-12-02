@@ -1,6 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { mutationOptions } from "@tanstack/react-query";
-import type { RunApproval } from "@/features/agents/api/activity-mutations";
+import type { PlanApproval } from "@/features/agents/api/activity-mutations";
 import { approvalQueries } from "@/features/approvals/api/approval-queries";
 import { createApiClient } from "@/lib/api-client";
 import { inboxQueries } from "./inbox-queries";
@@ -67,7 +67,7 @@ export function decideInboxApproval(
       approval,
       decision,
     }: {
-      approval: RunApproval;
+      approval: PlanApproval;
       decision: "approve" | "deny";
     }) => {
       const result = await createApiClient(apiOrigin).POST(

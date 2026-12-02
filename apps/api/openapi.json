@@ -5407,9 +5407,16 @@
               "approvals": {
                 "type": "array",
                 "items": {
-                  "$ref": "#/components/schemas/Approval"
+                  "$ref": "#/components/schemas/RunApproval"
                 },
                 "description": "Its open, unexpired Approvals (Freigaben), each as nunio renders the Action, never as the model put it."
+              },
+              "unconfirmed": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/UnconfirmedWrite"
+                },
+                "description": "Its Integration writes nunio could not confirm, which stopped it; only the student resolves them."
               }
             },
             "required": [
@@ -5419,7 +5426,8 @@
               "summaryGone",
               "summaryGoneReason",
               "verlauf",
-              "approvals"
+              "approvals",
+              "unconfirmed"
             ]
           }
         ]
@@ -6086,6 +6094,100 @@
           }
         ]
       },
+      "RunApproval": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Approval"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ActionShown"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The exact Plan Action, as the student confirms it (ADR-0010); null for an Integration write."
+              },
+              "write": {
+                "$ref": "#/components/schemas/IntegrationApproval"
+              }
+            },
+            "required": [
+              "write"
+            ]
+          }
+        ]
+      },
+      "IntegrationApproval": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/IntegrationWrite"
+          },
+          {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "tool": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "The server's own tool name."
+                  },
+                  "label": {
+                    "type": "string",
+                    "description": "nunio's German label."
+                  },
+                  "headlineArgument": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The argument shown first."
+                  },
+                  "grantable": {
+                    "type": "boolean",
+                    "description": "Whether the card offers „künftig immer erlauben“: a plain write, never one that always asks."
+                  }
+                },
+                "required": [
+                  "name",
+                  "label",
+                  "headlineArgument",
+                  "grantable"
+                ]
+              },
+              "arguments": {
+                "type": "object",
+                "additionalProperties": {},
+                "description": "Every argument of the exact Action, opened while it awaits the student, to show as plain text."
+              },
+              "taintedBy": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "description": "The Integrations, by name, whose content the Run read before this write, which made it ask though the tool is Immer erlaubt; null for a Connection Disconnected before it was asked; empty when that didn't cause the ask."
+              }
+            },
+            "required": [
+              "arguments",
+              "taintedBy"
+            ]
+          }
+        ],
+        "description": "The exact Integration write, as the student confirms it; null for a Plan Action."
+      },
       "Intervention": {
         "type": "object",
         "properties": {
@@ -6141,10 +6243,30 @@
                       "null"
                     ],
                     "description": "The Chat that made it, where it is resolved; null for a Run's."
+                  },
+                  "run": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "agentId": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "agentId"
+                    ],
+                    "description": "The Agent's Run that made it, whose Freigaben resolve it; null for a Chat's."
                   }
                 },
                 "required": [
-                  "chatId"
+                  "chatId",
+                  "run"
                 ]
               }
             ],
@@ -16244,6 +16366,13 @@
                       },
                       "fingerprint": {
                         "type": "string"
+                      },
+                      "grant": {
+                        "type": "boolean",
+                        "enum": [
+                          true
+                        ],
+                        "description": "„künftig immer erlauben“: approves and sets the write tool to Immer erlaubt in one step; only for a grantable Integration write."
                       }
                     },
                     "required": [
@@ -16348,6 +16477,24 @@
           },
           "409": {
             "description": "Nothing was approved: the Action changed since the student was shown it (error changed), the request expired (error expired), or it was already answered or shown with another fingerprint (error stale).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "not_grantable: `grant` for an Action whose tool can't be Immer erlaubt (a Plan Action, a write that always asks, or one nunio no longer offers); nothing was decided.",
             "content": {
               "application/json": {
                 "schema": {

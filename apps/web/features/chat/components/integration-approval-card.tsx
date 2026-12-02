@@ -60,12 +60,80 @@ export const headlineFirst = (
 };
 
 /**
- * A write through a Connection, asked at the composer (artboard 5A with 5B's checkbox): the Integration, nunio's label
- * and every argument of the exact Action (ADR-0010), the headline argument first, one of a batch. A grantable write
- * offers "künftig immer erlauben", which approves it and sets the tool to Immer erlaubt (#260). One that is Immer
- * erlaubt but asked because the Chat read other Integrations says so instead (taint, #297); a write that always asks
- * never does.
+ * What an Integration write's Approval card shows beneath its header, in a Chat and in an Agent's Freigaben alike:
+ * every argument of the exact Action (ADR-0010), the headline argument first. A grantable write offers "künftig immer
+ * erlauben", which approves it and sets the tool to Immer erlaubt (#260). One that is Immer erlaubt but asked because
+ * the Chat or Run (`where`) read other Integrations says so instead (taint, #297); a write that always asks never does.
  */
+export function IntegrationApprovalDetails({
+  tool,
+  args,
+  taintedBy: tainting,
+  where,
+  always,
+  onAlways,
+  busy,
+}: {
+  tool: { label: string; headlineArgument: string | null; grantable: boolean };
+  args: Record<string, unknown>;
+  taintedBy: (string | null)[];
+  where: "Chat" | "Lauf";
+  always: boolean;
+  onAlways: (always: boolean) => void;
+  busy: boolean;
+}) {
+  const alwaysId = useId();
+  const taintedBy = tool.grantable ? tainting : [];
+  return (
+    <>
+      <Arguments entries={headlineFirst(args, tool.headlineArgument)} />
+      {taintedBy.length > 0 && (
+        <p className="pt-1 text-sm text-base-600">
+          Normalerweise „Immer erlaubt“. nunio fragt diesmal, weil dieser{" "}
+          {where} vorher Inhalte aus{" "}
+          {new Intl.ListFormat("de", { type: "conjunction" }).format(
+            // One Disconnected since has no name left; several such read as one.
+            [
+              ...new Set(
+                taintedBy.map((name) => name ?? "einer getrennten Verbindung"),
+              ),
+            ],
+          )}{" "}
+          gelesen hat.
+        </p>
+      )}
+      {offersAlways(tool, tainting) && (
+        <label
+          htmlFor={alwaysId}
+          className="flex cursor-pointer items-start gap-2.5 pt-1"
+        >
+          <Checkbox
+            id={alwaysId}
+            checked={always}
+            disabled={busy}
+            onCheckedChange={(next) => onAlways(next === true)}
+          />
+          <span className="flex flex-col text-sm leading-5">
+            <span className="font-medium text-base-800">
+              „{tool.label}“ künftig immer erlauben
+            </span>
+            <span className="text-xs text-base-500">
+              gilt für alle Chats und Agents
+            </span>
+          </span>
+        </label>
+      )}
+    </>
+  );
+}
+
+/** Whether a card offers „künftig immer erlauben“: a grantable write, unless taint made it ask. */
+export const offersAlways = (
+  tool: { grantable: boolean },
+  taintedBy: readonly unknown[],
+) => tool.grantable && !taintedBy.length;
+
+/** A write through a Connection, asked at the composer (artboard 5A with 5B's checkbox), one of a batch. */
 export function IntegrationApprovalCard({
   proposal,
   position,
@@ -82,11 +150,8 @@ export function IntegrationApprovalCard({
   onDecide: (decision: Decision) => void;
 }) {
   const { integration, tool } = proposal;
-  const taintedBy = tool.grantable ? (proposal.action?.taintedBy ?? []) : [];
-  // Asked though Immer erlaubt, a tainted write offers no grant.
-  const offersAlways = tool.grantable && !taintedBy.length;
+  const taintedBy = proposal.action?.taintedBy ?? [];
   const [always, setAlways] = useState(false);
-  const alwaysId = useId();
   return (
     <ComposerCard
       icon={
@@ -118,7 +183,9 @@ export function IntegrationApprovalCard({
             disabled={busy}
             // A tick from before the tool stopped being grantable no longer counts.
             onClick={() =>
-              onDecide(always && offersAlways ? "grant" : "approve")
+              onDecide(
+                always && offersAlways(tool, taintedBy) ? "grant" : "approve",
+              )
             }
           >
             {busy && <LoaderCircle className="motion-safe:animate-spin" />}
@@ -127,48 +194,15 @@ export function IntegrationApprovalCard({
         </>
       }
     >
-      <Arguments
-        entries={headlineFirst(
-          proposal.action?.arguments ?? {},
-          tool.headlineArgument,
-        )}
+      <IntegrationApprovalDetails
+        tool={tool}
+        args={proposal.action?.arguments ?? {}}
+        taintedBy={taintedBy}
+        where="Chat"
+        always={always}
+        onAlways={setAlways}
+        busy={busy}
       />
-      {taintedBy.length > 0 && (
-        <p className="pt-1 text-sm text-base-600">
-          Normalerweise „Immer erlaubt“. nunio fragt diesmal, weil dieser Chat
-          vorher Inhalte aus{" "}
-          {new Intl.ListFormat("de", { type: "conjunction" }).format(
-            // One Disconnected since has no name left; several such read as one.
-            [
-              ...new Set(
-                taintedBy.map((name) => name ?? "einer getrennten Verbindung"),
-              ),
-            ],
-          )}{" "}
-          gelesen hat.
-        </p>
-      )}
-      {offersAlways && (
-        <label
-          htmlFor={alwaysId}
-          className="flex cursor-pointer items-start gap-2.5 pt-1"
-        >
-          <Checkbox
-            id={alwaysId}
-            checked={always}
-            disabled={busy}
-            onCheckedChange={(next) => setAlways(next === true)}
-          />
-          <span className="flex flex-col text-sm leading-5">
-            <span className="font-medium text-base-800">
-              „{tool.label}“ künftig immer erlauben
-            </span>
-            <span className="text-xs text-base-500">
-              gilt für alle Chats und Agents
-            </span>
-          </span>
-        </label>
-      )}
     </ComposerCard>
   );
 }

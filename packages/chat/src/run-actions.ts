@@ -182,22 +182,45 @@ export type SealedBriefing = {
   };
 };
 /**
+ * A write through a Connection as its call names it, the Action's plain arguments with nunio's names for the tool and
+ * its Integration; its tool arguments apart.
+ */
+export type RunWrite = {
+  integrationKey: string;
+  connectionId: string;
+  toolName: string;
+  pinHash: string;
+  /** nunio's label for the tool and the Integration's name, which the model is told the outcome under. */
+  label: string;
+  integrationName: string;
+};
+/**
  * One Capability call of a step as stored: the Action the gate performs, the Artifact Run it starts, the Notice it
- * sends, the Briefing it writes, or why none could be. Dates as ISO strings.
+ * sends, the Briefing it writes, the write through a Connection with its tool arguments sealed like a Notice's text,
+ * or why none could be. Dates as ISO strings.
  */
 export type StoredCall = {
   toolCallId: string;
   toolName: string;
 } & (
   | { intent: Record<string, unknown> }
+  | { write: RunWrite & { arguments: SealedNotice } }
   | { artifact: { kind: ArtifactKind; topicIds: string[] } }
   | { notice: SealedNotice }
   | { briefing: SealedBriefing }
   | { invalid: string }
 );
-/** A call as read, before it is stored: a Notice's or Briefing's text is still plain until it is sealed with the step. */
+/**
+ * A call as read, before it is stored: a Notice's or Briefing's text, and a write's tool arguments, are still plain
+ * until they are sealed with the step.
+ */
 export type ReadCall =
   | StoredCall
+  | {
+      toolCallId: string;
+      toolName: string;
+      writeDraft: RunWrite & { arguments: Record<string, unknown> };
+    }
   | { toolCallId: string; toolName: string; noticeText: string }
   | {
       toolCallId: string;
@@ -225,6 +248,9 @@ export const startsArtifact = (call: StoredCall) => callTo(call, "artifact");
 export const sendsNotice = (call: StoredCall) => callTo(call, "notice");
 /** Whether a call was to Briefing erstellen, which writes a Briefing instead of asking the gate. */
 export const writesBriefing = (call: StoredCall) => callTo(call, "briefing");
+/** Where a write's sealed tool arguments are kept, for call `call` of step `n`. */
+export const writeArgumentsId = (runId: string, n: number, call: number) =>
+  `${runId}:${n}:${call}:arguments`;
 
 /** A stored intent with its dates revived, as the gate takes it; a Task Action has none. */
 export const intentOf = (call: { intent: Record<string, unknown> }) => {
@@ -698,6 +724,15 @@ export function resultOf(
 ): string {
   if ("invalid" in call) return `Refused, nothing was asked: ${call.invalid}`;
   if (!action) throw new Error(`Call ${call.toolCallId} was never performed`);
+  // A Run's new write is performed only on its Connection's Grant; the student decides any other after the Run.
+  const write =
+    "write" in call
+      ? `"${call.write.label}" in ${call.write.integrationName}`
+      : null;
+  if (write && action.status === "done")
+    return `Done: nunio performed ${write} without asking, as the student always allows it (Immer erlaubt).`;
+  if (write && action.status === "failed")
+    return `Failed, it did not happen: nunio performed ${write} without asking, but it failed (${action.failure}).`;
   switch (action.status) {
     case "done": {
       if (action.kind === "studyBlock.move")

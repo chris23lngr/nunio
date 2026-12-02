@@ -78,8 +78,9 @@ export const runCaps = {
   briefings: 1,
 } as const;
 /**
- * A Chat turn makes at most this many Integration writes on a Connection's Grant; later ones are asked. One dispatched
- * counts whatever became of it; one the student approved does not.
+ * A Chat turn or an Agent's Run makes at most this many Integration writes on a Connection's Grant (ADR-0026); later
+ * ones are asked in a Chat and refused with `run_cap` in a Run. One dispatched counts whatever became of it; one the
+ * student approved does not.
  */
 export const maxGrantedWrites = 3;
 /** At most this many of an Agent's Approvals are open at once, across its Runs (ADR-0026); past it, `open_approvals_cap`. */
@@ -129,15 +130,17 @@ export interface Snapshot<K extends Kind = Kind> {
   runUse: RunUse | null;
   /** Whether a Run asked for it, rather than a Chat; read for Integration Actions, which a Chat-only tool limits. */
   inRun?: boolean;
-  /** For a new Integration Action in a Chat, the Connection's Grant for its tool (Immer erlaubt); null without one. */
+  /** For a Run's Integration Action, whether its Agent had the tool on as the Run started (its snapshot). */
+  toolOn?: boolean;
+  /** For a new Integration Action, the Connection's Grant for its tool (Immer erlaubt); null without one. */
   connectionGrant?: { id: string } | null;
-  /** The Integration writes the Chat turn already dispatched on a Grant. */
+  /** The Integration writes the Chat turn, or the Run, already dispatched on a Grant. */
   grantedWrites?: number;
   /** For a Chat's Integration Action, whether another write of its turn is Unconfirmed. */
   turnUnconfirmed?: boolean;
   /**
-   * For an Integration Action, every Connection the Chat read so far: directly, or through a record that lists it
-   * (ADR-0026). Any other than the Action's own suspends its Grant (taint).
+   * For an Integration Action, every Connection the Chat or Run read so far: directly, or through a record that lists
+   * it (ADR-0026). Any other than the Action's own suspends its Grant (taint).
    */
   connectionsRead?: readonly string[];
 }
@@ -200,17 +203,19 @@ export const isGrantableTool = (tool: { class: string; chatOnly: boolean }) =>
 /**
  * An Integration Action (#280): never for a Paused or Ended Agent or a Run that ended, only on a Connected Connection,
  * only for a write tool nunio offers now under the pin the call was made under (#262), never a Chat-only one in a
- * Run; then on a matching Approval, or in a Chat on the Connection's Grant while the turn has granted writes left, or
- * it asks. A Grant doesn't apply once the Chat read any other Connection (taint, ADR-0026): the write asks, naming
- * them. A write asked before the Grant keeps waiting for its Approval (#260). A tool reclassified since still honours a
- * matching Approval; one re-reviewed under a new pin no longer matches it, since the fingerprint holds the current
- * pin. A Run's Grants, caps, per-Agent tool on/off and taint come with their own tickets.
+ * Run, nor in a Run one its Agent didn't have on as it started. Then on a matching Approval; or, for a new call, within
+ * the Run's caps (ADR-0026), on the Connection's Grant while the Chat turn or Run has granted writes left; or it asks,
+ * within the Run's share of Approvals. A Grant doesn't apply once the Chat or Run read any other Connection (taint,
+ * ADR-0026): the write asks, naming them. Past its granted writes, a Chat asks and a Run is refused `run_cap`. A write
+ * asked before the Grant keeps waiting for its Approval (#260). A tool reclassified since still honours a matching
+ * Approval; one re-reviewed under a new pin no longer matches it, since the fingerprint holds the current pin.
  */
 function decideIntegration(s: Snapshot<"integration.call">): Decision {
   const { agent } = s;
   if (agent?.state === "ended") return refuse("ended");
   if (agent?.state === "paused") return refuse("paused");
-  if (s.runUse?.ended) return refuse("run_ended");
+  const use = s.runUse;
+  if (use?.ended) return refuse("run_ended");
   const subject = s.subject as IntegrationSubject | null;
   if (!subject) return refuse("not_owner");
   if (subject.connection.state !== "connected")
@@ -219,6 +224,7 @@ function decideIntegration(s: Snapshot<"integration.call">): Decision {
   if (!tool || (tool.class !== "write" && tool.class !== "write_always_asked"))
     return refuse("tool_unavailable");
   if (tool.chatOnly && s.inRun) return refuse("tool_unavailable");
+  if (s.inRun && !s.toolOn) return refuse("no_capability");
   // A new call made against a definition nunio no longer has reviewed; an asked one goes by its fingerprint.
   if (!s.approval && s.intent.args.pinHash !== tool.definitionHash)
     return refuse("tool_unavailable");
@@ -226,16 +232,25 @@ function decideIntegration(s: Snapshot<"integration.call">): Decision {
   if (s.turnUnconfirmed) return refuse("unconfirmed");
   const approved = answered(s);
   if (approved || s.approval) return approved ?? { outcome: "await_approval" };
+  // Every call of a Run counts, whatever becomes of it, so a Run cannot probe the gate in a loop.
+  if (use && (use.calls >= runCaps.calls || use.stepCalls >= runCaps.stepCalls))
+    return refuse("run_cap");
+  const asked = (decision: Decision): Decision => {
+    if (use && use.approvals >= runCaps.approvals) return refuse("run_cap");
+    if (use && use.openApprovals >= maxOpenApprovals)
+      return refuse("open_approvals_cap");
+    return decision;
+  };
   const grant = s.connectionGrant;
-  if (!grant || s.inRun || !isGrantableTool(tool))
-    return { outcome: "await_approval" };
+  if (!grant || !isGrantableTool(tool))
+    return asked({ outcome: "await_approval" });
   const taintedBy = (s.connectionsRead ?? []).filter(
     (id) => id !== s.intent.args.connectionId,
   );
-  if (taintedBy.length) return { outcome: "await_approval", taintedBy };
+  if (taintedBy.length) return asked({ outcome: "await_approval", taintedBy });
   if ((s.grantedWrites ?? maxGrantedWrites) < maxGrantedWrites)
     return { outcome: "dispatch", authority: { grantId: grant.id } };
-  return { outcome: "await_approval" };
+  return s.inRun ? refuse("run_cap") : { outcome: "await_approval" };
 }
 
 const dayMs = 24 * 60 * 60_000;

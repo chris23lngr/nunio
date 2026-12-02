@@ -209,3 +209,37 @@ export function integrationWriteTools(
       })),
   };
 }
+
+/** A write tool of a Connection an Agent's Run may use: one it had on as it started, with the pin it is offered under. */
+export interface RunWritableTool extends ReadableTool {
+  /** The hash of the pinned definition the model is shown, which the call is made under. */
+  definitionHash: string;
+}
+
+/**
+ * The write tools of a Run's step, built from their pinned definitions. None has an `execute`: the step hands its calls
+ * back, and the gate performs them after it as `integration.call` Actions, on the Connection's Grant or asked in the
+ * Agent's Freigaben (ADR-0028). `taken` holds the model names other tools have, so none is given twice; `named` finds
+ * the tool a call was made to.
+ */
+export function runWriteTools(
+  writable: readonly RunWritableTool[],
+  taken: Record<string, unknown>,
+) {
+  const tools: Record<string, Tool<Record<string, unknown>>> = {};
+  const named = new Map<string, RunWritableTool>();
+  for (const writableTool of writable) {
+    const { integration, name, definition } = writableTool;
+    const sanitised = modelToolName(integration.key, name);
+    const modelName =
+      sanitised in tools || sanitised in taken
+        ? modelToolName(integration.key, name, { hashed: true })
+        : sanitised;
+    tools[modelName] = tool({
+      description: `${definition.description}\n\n(${integration.name}, write tool: nunio checks each call after your step, then performs it at once if the student always allows it, or asks the student, who decides after this Run. Call it only for what your Instructions ask for.)`,
+      inputSchema: jsonSchema<Record<string, unknown>>(definition.inputSchema),
+    });
+    named.set(modelName, writableTool);
+  }
+  return { tools, named };
+}

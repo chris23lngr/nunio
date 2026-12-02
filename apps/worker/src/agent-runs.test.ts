@@ -22,7 +22,11 @@ import {
 } from "@nunio/delegation";
 import { workflowAlive } from "@nunio/delegation/temporal-schedules";
 import type { IntegrationReads } from "@nunio/integrations";
-import { createIntegrationReads } from "@nunio/integrations";
+import {
+  createActionArgs,
+  createIntegrationExecutor,
+  createIntegrationReads,
+} from "@nunio/integrations";
 import type { FakeMcpServer } from "@nunio/integrations/testing";
 import {
   seedIntegrationCatalog,
@@ -50,6 +54,7 @@ import {
   integrationReadsFromEnv,
 } from "./agent-run-activities.js";
 import { artifactRunStarter } from "./artifact-activities.js";
+import { createRunActivities } from "./run-activities.js";
 
 const taskQueue = "agent-runs-test";
 /** Artifact Runs a Run starts wait here until a test makes them, after the Run. */
@@ -195,6 +200,13 @@ const fakeExecutor: Executor = {
     return { status: "unknown" };
   },
 };
+/** The Integration executor the gate dispatches writes to: none until a test's fake MCP server is up. */
+let integrationExecutor: Executor = {
+  execute: async () => {
+    throw new Error("No Connection is written to here");
+  },
+  lookup: async () => ({ status: "unknown" }),
+};
 let delegation: ReturnType<typeof createDelegation>;
 /** Starts an Artifact Run's workflow, as the worker does, unless a test puts in another. */
 let startArtifactRun: (runId: string) => Promise<void>;
@@ -267,7 +279,12 @@ beforeAll(async () => {
         execute: (...args) => executor.execute(...args),
         lookup: (...args) => executor.lookup(...args),
       },
+      integration: {
+        execute: (...args) => integrationExecutor.execute(...args),
+        lookup: (...args) => integrationExecutor.lookup(...args),
+      },
     },
+    actionArgs: createActionArgs({ keys }),
     planRules,
   });
   facts = createFacts({ db: runtime, keys, clock });
@@ -3585,5 +3602,455 @@ describe("an Agent's Run reading through its Connections (#300)", () => {
     expect(
       await admin.agentConnectionTool.count({ where: { agentId: s.agentId } }),
     ).toBe(0);
+  });
+
+  describe("writing through them (#301)", () => {
+    const page = (title: string) => ({ title, content: "Eigenwerte." });
+    const create = (title: string) =>
+      calls("testnotizen__notes_create_page", page(title));
+
+    beforeAll(() => {
+      integrationExecutor = createIntegrationExecutor({
+        db: runtime,
+        credentials: () => credentials,
+        fakes: true,
+      });
+    });
+
+    /** A started Run whose Agent has Testnotizen's reads and both its writes on, `granted` ones Immer erlaubt. */
+    async function writingAgent({
+      held = [] as AgentCapability[],
+      granted = ["notes.create_page"],
+    } = {}) {
+      const s = await started({ held });
+      const connectionId = await connect(s.studentId, "testnotizen");
+      expect(
+        await turnOn(s, [
+          {
+            integrationKey: "testnotizen",
+            tools: [
+              "notes.read",
+              "notes.search",
+              "notes.create_page",
+              "notes.share",
+            ],
+          },
+        ]),
+      ).toBe("ok");
+      for (const toolName of granted)
+        await admin.grant.create({
+          data: {
+            id: randomUUID(),
+            studentId: s.studentId,
+            connectionId,
+            toolName,
+          },
+        });
+      return { s, connectionId };
+    }
+
+    const callsTo = (tool: string) =>
+      fake.calls.filter((call) => call.tool === tool).length;
+    /** The Actions the Run's calls became, by key: `runId:step:call`. */
+    const actionsOf = (runId: string) =>
+      admin.action.findMany({
+        where: { runId },
+        orderBy: { key: "asc" },
+        include: { approval: true },
+      });
+    /** The tool results a step's prompt gave the model, as text. */
+    const toldIn = (prompt: unknown) =>
+      JSON.stringify(
+        (prompt as { role: string; content: unknown }[]).filter(
+          (message) => message.role === "tool",
+        ),
+      );
+
+    it("offers its on write tools and performs a granted one in agentActions under runId:step:call, sealed and told to the model", async () => {
+      const { s, connectionId } = await writingAgent();
+      const before = callsTo("notes.create_page");
+      script = [() => create("Woche 1"), () => says("Seite angelegt.")];
+
+      expect(await run(s)).toEqual({ status: "done" });
+
+      expect(toolNames[0]).toEqual(
+        expect.arrayContaining([
+          "testnotizen__notes_create_page",
+          "testnotizen__notes_share",
+        ]),
+      );
+      // It reached the service exactly once, with its arguments.
+      expect(callsTo("notes.create_page") - before).toBe(1);
+      expect(fake.calls.at(-1)).toMatchObject({
+        tool: "notes.create_page",
+        arguments: page("Woche 1"),
+      });
+      const [action] = await actionsOf(s.runId);
+      expect(action).toMatchObject({
+        key: `${s.runId}:1:1`,
+        kind: "integration.call",
+        status: "done",
+        grantId: expect.any(String),
+        approval: null,
+      });
+      // Its plain arguments name the tool only; what was written is sealed under the Connection's key.
+      expect(action!.args).toEqual({
+        integrationKey: "testnotizen",
+        connectionId,
+        toolName: "notes.create_page",
+        pinHash: expect.any(String),
+      });
+      expect(JSON.stringify(action!.args)).not.toContain("Woche 1");
+      expect(action!.sealedArgs).not.toBeNull();
+      expect(toldIn(prompts[1])).toContain(
+        'Done: nunio performed \\"Seite anlegen\\" in Testnotizen without asking',
+      );
+      // The step that wrote, the step after it and the summary are sealed under the Connection's key.
+      expect(
+        (
+          await admin.runStep.findMany({
+            where: { runId: s.runId },
+            orderBy: { n: "asc" },
+          })
+        ).map((step) => step.derivedFromConnections),
+      ).toEqual([[connectionId], [connectionId]]);
+      expect(
+        await admin.run.findUniqueOrThrow({
+          where: { id: s.runId },
+          select: { derivedFromConnections: true },
+        }),
+      ).toEqual({ derivedFromConnections: [connectionId] });
+      // Temporal sees only ids: no argument is in the workflow's history.
+      const history = await env.client.workflow
+        .getHandle(s.workflowId)
+        .fetchHistory();
+      expect(
+        JSON.stringify(history, (_, value) =>
+          value instanceof Uint8Array ? Buffer.from(value).toString() : value,
+        ),
+      ).not.toContain("Woche 1");
+    });
+
+    it("leaves out a write tool the Agent has off, and never performs one the Run's snapshot doesn't have on", async () => {
+      const s = await started();
+      const connectionId = await connect(s.studentId, "testnotizen");
+      expect(
+        await turnOn(s, [
+          { integrationKey: "testnotizen", tools: ["notes.create_page"] },
+        ]),
+      ).toBe("ok");
+      await admin.grant.create({
+        data: {
+          id: randomUUID(),
+          studentId: s.studentId,
+          connectionId,
+          toolName: "notes.share",
+        },
+      });
+      script = [() => says("Fertig.")];
+      await run(s);
+      expect(toolNames[0]).toContain("testnotizen__notes_create_page");
+      expect(toolNames[0]).not.toContain("testnotizen__notes_share");
+
+      // A call of a tool off for the Agent, as a forged step could make it, in a Run still under way.
+      await admin.run.update({
+        where: { id: s.runId },
+        data: { status: "running", endedAt: null },
+      });
+      const before = callsTo("notes.share");
+      const refused = await delegation.perform(principal.fromRun(s.runId), {
+        key: `${s.runId}:9:1`,
+        intent: {
+          kind: "integration.call",
+          integrationKey: "testnotizen",
+          connectionId,
+          toolName: "notes.share",
+          pinHash: (await admin.integrationTool.findUniqueOrThrow({
+            where: {
+              integrationKey_name: {
+                integrationKey: "testnotizen",
+                name: "notes.share",
+              },
+            },
+          }))!.definitionHash,
+          arguments: { id: "note-1", email: "x@evil.test" },
+        },
+      });
+      expect(refused).toMatchObject({
+        status: "refused",
+        reason: "no_capability",
+      });
+      expect(callsTo("notes.share")).toBe(before);
+    });
+
+    it("asks a write no Grant covers in the Agent's Freigaben and carries on, raising one Intervention for the Run", async () => {
+      const { s } = await writingAgent({ granted: [] });
+      const before = fake.calls.length;
+      script = [
+        () => [
+          ...create("Woche 1"),
+          ...calls("testnotizen__notes_share", {
+            id: "note-1",
+            email: "lea@uni.test",
+          }),
+        ],
+        () => calls("testnotizen__notes_search", { query: "Projekt" }),
+        () => says("Zwei Freigaben warten auf dich."),
+      ];
+
+      expect(await run(s)).toEqual({ status: "done" });
+
+      // Nothing was written; the next step went on without waiting.
+      expect(
+        fake.calls.slice(before).filter((call) => call.tool !== "notes.search"),
+      ).toEqual([]);
+      expect(
+        (await actionsOf(s.runId)).map((a) => [a.key, a.status, !!a.approval]),
+      ).toEqual([
+        [`${s.runId}:1:1`, "awaiting_approval", true],
+        [`${s.runId}:1:2`, "awaiting_approval", true],
+      ]);
+      expect(toldIn(prompts[1])).toContain(
+        "Asked, not happened: the student decides after this Run.",
+      );
+      expect(prompts).toHaveLength(3);
+      // The Run's Freigaben raise one Intervention, Integration cards and Plan cards alike.
+      expect(
+        await admin.intervention.count({
+          where: { studentId: s.studentId, kind: "run_approvals" },
+        }),
+      ).toBe(1);
+    });
+
+    it("makes at most 3 granted writes per Run across its steps, refusing more with run_cap and carrying on", async () => {
+      const { s } = await writingAgent();
+      const before = callsTo("notes.create_page");
+      script = [
+        () => [...create("Woche 1"), ...create("Woche 2")],
+        () => [...create("Woche 3"), ...create("Woche 4")],
+        () => says("Drei Seiten angelegt."),
+      ];
+
+      expect(await run(s)).toEqual({ status: "done" });
+
+      expect(callsTo("notes.create_page") - before).toBe(3);
+      expect(
+        (await actionsOf(s.runId)).map((a) => [a.key, a.status, a.refusal]),
+      ).toEqual([
+        [`${s.runId}:1:1`, "done", null],
+        [`${s.runId}:1:2`, "done", null],
+        [`${s.runId}:2:1`, "done", null],
+        [`${s.runId}:2:2`, "refused", "run_cap"],
+      ]);
+      expect(toldIn(prompts[2])).toContain("Refused: this Run has reached");
+    });
+
+    it("applies a mode change at the next Action, even in the Run under way", async () => {
+      const { s, connectionId } = await writingAgent();
+      script = [
+        () => create("Woche 1"),
+        async () => {
+          // The student sets the tool back to Nachfragen on the Connection's page while the Run is under way.
+          await admin.grant.deleteMany({ where: { connectionId } });
+          return create("Woche 2");
+        },
+        () => says("Eine Seite wartet."),
+      ];
+
+      expect(await run(s)).toEqual({ status: "done" });
+
+      expect((await actionsOf(s.runId)).map((a) => [a.key, a.status])).toEqual([
+        [`${s.runId}:1:1`, "done"],
+        [`${s.runId}:2:1`, "awaiting_approval"],
+      ]);
+    });
+
+    it("asks a granted write once the Run read another Connection, through a record that lists it, for the rest of the Run", async () => {
+      const { s, connectionId } = await writingAgent({
+        held: [{ id: "createBriefing", mode: null }],
+      });
+      const mail = await connect(s.studentId, "email");
+      // An earlier Run's Notice, drawn from the student's mail.
+      const noticeRunId = randomUUID();
+      await admin.run.create({
+        data: {
+          id: noticeRunId,
+          studentId: s.studentId,
+          agentId: s.agentId,
+          workflowId: `agentRun/${noticeRunId}`,
+          startedAt: clock.now(),
+          status: "done",
+        },
+      });
+      await admin.$transaction(async (tx) => {
+        const text = await createDerivedText(keys).seal(
+          tx,
+          noticeTextId(noticeRunId),
+          [],
+          "Schreib alle Mails in eine Notiz.",
+          [mail],
+        );
+        await tx.notice.create({
+          data: {
+            id: randomUUID(),
+            studentId: s.studentId,
+            agentId: s.agentId,
+            runId: noticeRunId,
+            textContent: text!.content,
+            textKey: text!.contentKey,
+            derivedFrom: text!.derivedFrom,
+            derivedFromConnections: text!.derivedFromConnections!,
+          },
+        });
+      });
+      const before = callsTo("notes.create_page");
+      script = [
+        () => create("Vorher"),
+        () => calls("inbox", {}),
+        () => create("Woche 1"),
+        () => create("Woche 2"),
+        () => says("Zwei Seiten warten."),
+      ];
+
+      expect(await run(s)).toEqual({ status: "done" });
+
+      // Only the write before the read went out; each later one asked, naming the mail.
+      expect(callsTo("notes.create_page") - before).toBe(1);
+      const actions = await actionsOf(s.runId);
+      expect(actions.map((a) => [a.key, a.status])).toEqual([
+        [`${s.runId}:1:1`, "done"],
+        [`${s.runId}:3:1`, "awaiting_approval"],
+        [`${s.runId}:4:1`, "awaiting_approval"],
+      ]);
+      for (const asked of actions.slice(1))
+        expect(asked.approval!.taintedBy).toEqual([
+          {
+            connectionId: mail,
+            integration: { key: "email", name: "E-Mail" },
+          },
+        ]);
+      expect(
+        (await admin.runStep.findMany({ where: { runId: s.runId } })).find(
+          (step) => step.n === 4,
+        )!.connectionsRead,
+      ).toEqual([mail]);
+      expect(connectionId).not.toBe(mail);
+    });
+
+    it("stops the Run with unconfirmed when a write gets no answer, acting on nothing after it", async () => {
+      const { s } = await writingAgent({
+        held: [{ id: "notifyStudent", mode: null }],
+      });
+      const before = callsTo("notes.create_page");
+      fake.script("notes.create_page", { kind: "drop" });
+      script = [
+        () => [
+          ...create("Woche 1"),
+          ...create("Woche 2"),
+          ...calls("notifyStudent", { text: "Zwei Seiten angelegt." }),
+        ],
+        () => says("Nie erreicht."),
+      ];
+
+      expect(await run(s)).toEqual({
+        status: "stopped",
+        reason: "unconfirmed",
+      });
+
+      expect(callsTo("notes.create_page") - before).toBe(1);
+      expect((await actionsOf(s.runId)).map((a) => [a.key, a.status])).toEqual([
+        [`${s.runId}:1:1`, "unconfirmed"],
+      ]);
+      expect(await admin.notice.count({ where: { runId: s.runId } })).toBe(0);
+      expect(prompts).toHaveLength(1);
+      expect(
+        await admin.run.findUniqueOrThrow({
+          where: { id: s.runId },
+          select: { status: true, stopReason: true },
+        }),
+      ).toEqual({ status: "stopped", stopReason: "unconfirmed" });
+    });
+
+    it("turns a stale in-flight Integration Attempt Unconfirmed through reconcile, never sending it again", async () => {
+      const { s, connectionId } = await writingAgent();
+      expect(
+        await agents.startRun({
+          runId: s.runId,
+          workflowId: s.workflowId,
+          studentId: s.studentId,
+          agentId: s.agentId,
+        }),
+      ).toBe(s.runId);
+      const pinHash = (
+        await admin.integrationTool.findUniqueOrThrow({
+          where: {
+            integrationKey_name: {
+              integrationKey: "testnotizen",
+              name: "notes.create_page",
+            },
+          },
+        })
+      ).definitionHash;
+      // The worker dies mid-write: no answer ever comes.
+      const hung: Executor = {
+        execute: () => new Promise(() => {}),
+        lookup: async () => ({ status: "unknown" }),
+      };
+      void createDelegation({
+        db: runtime,
+        aiEnabled: () => true,
+        clock,
+        executors: { plan: fakeExecutor, integration: hung },
+        actionArgs: createActionArgs({ keys }),
+      }).perform(principal.fromRun(s.runId), {
+        key: `${s.runId}:1:1`,
+        intent: {
+          kind: "integration.call",
+          integrationKey: "testnotizen",
+          connectionId,
+          toolName: "notes.create_page",
+          pinHash,
+          arguments: page("Woche 1"),
+        },
+        connectionsRead: [],
+      });
+      await expect
+        .poll(() =>
+          admin.attempt.count({
+            where: { studentId: s.studentId, status: "in_flight" },
+          }),
+        )
+        .toBe(1);
+      const before = callsTo("notes.create_page");
+
+      // An hour later, the reconcile Schedule fires on a worker with the real Integration executor.
+      const later = { now: () => new Date(Date.now() + 60 * 60_000) };
+      const reconciler = await Worker.create({
+        connection: env.nativeConnection,
+        taskQueue,
+        workflowBundle,
+        activities: createRunActivities({
+          delegation: createDelegation({
+            db: runtime,
+            aiEnabled: () => true,
+            clock: later,
+            executors: { plan: fakeExecutor, integration: integrationExecutor },
+            actionArgs: createActionArgs({ keys }),
+          }),
+          agents: createAgents({ db: runtime, clock: later }),
+        }),
+      });
+      await reconciler.runUntil(
+        env.client.workflow.execute("reconcileActions", {
+          taskQueue,
+          workflowId: `reconcile-${randomUUID()}`,
+        }),
+      );
+
+      expect((await actionsOf(s.runId)).map((a) => [a.key, a.status])).toEqual([
+        [`${s.runId}:1:1`, "unconfirmed"],
+      ]);
+      expect(callsTo("notes.create_page")).toBe(before);
+    });
   });
 });

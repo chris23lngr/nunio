@@ -398,7 +398,7 @@ function recordOf(a: Row): ActionRecord {
 export interface PerformRequest {
   key: string;
   intent: ActionIntent;
-  /** For a Chat's Integration Action, every Connection the Chat read so far (taint, #297). */
+  /** For an Integration Action, every Connection the Chat or Run read so far (taint, #297). */
   connectionsRead?: readonly string[];
 }
 
@@ -1003,14 +1003,15 @@ export function createGate({
       }
       // A Chat turn's writes share its key up to the call: `chatId:answerId:`.
       const turn = key.slice(0, key.lastIndexOf(":") + 1);
-      // A Chat's new Integration Action reads its Connection's Grant. Offered as granted, it also counts the granted
-      // writes its turn already made, whose keys share `chatId:answerId:`; under a lock on that prefix, so the turn's
-      // calls are counted in turn. A write the Chat asks reads the Grant only to say whether taint made it ask: it is
-      // never sent on a Grant set meanwhile.
+      // A new Integration Action reads its Connection's Grant: read at each call, so a mode change applies at the next
+      // Action, even in a Run under way (#260). A Run counts the granted writes it made, under its Agent's lock. In a
+      // Chat, offered as granted, it counts those its turn made, whose keys share `chatId:answerId:`, under a lock on
+      // that prefix, so the turn's calls are counted in turn; a write the Chat asks reads the Grant only to say whether
+      // taint made it ask: it is never sent on a Grant set meanwhile.
       let connectionGrant: { id: string } | null = null;
       let grantedWrites = 0;
-      if (!run && !existing && subject && parsed.kind === "integration.call") {
-        if (grantedOnly)
+      if (!existing && subject && parsed.kind === "integration.call") {
+        if (!run && grantedOnly)
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${studentId}:${turn}`}))`;
         connectionGrant = await tx.grant.findUnique({
           where: {
@@ -1021,15 +1022,28 @@ export function createGate({
           },
           select: { id: true },
         });
-        if (grantedOnly)
+        if (run || grantedOnly)
           grantedWrites = await tx.action.count({
             where: {
               kind: "integration.call",
-              key: { startsWith: turn },
               grantId: { not: null },
+              ...(run ? { runId: run.id } : { key: { startsWith: turn } }),
             },
           });
       }
+      // A Run's Integration Action is for a tool its Agent had on as the Run started.
+      const toolOn =
+        run !== null &&
+        parsed.kind === "integration.call" &&
+        (
+          (run.connectionTools as
+            | { connectionId: string; tools: string[] }[]
+            | null) ?? []
+        ).some(
+          (c) =>
+            c.connectionId === parsed.connectionId &&
+            c.tools.includes(parsed.toolName),
+        );
       // Once one of a Chat turn's writes is Unconfirmed, the turn takes no further write.
       const turnUnconfirmed =
         !run &&
@@ -1096,6 +1110,7 @@ export function createGate({
         taskDue,
         runUse,
         inRun: Boolean(run),
+        toolOn,
         connectionGrant,
         grantedWrites,
         turnUnconfirmed,
@@ -1119,9 +1134,9 @@ export function createGate({
         verdict.outcome === "refuse" && verdict.reason === "unconfirmed";
       if (grantedOnly && !onGrant && !afterUnconfirmed)
         return { outcome: null } as const;
-      // Only `performGranted` acts on a Connection's Grant; asked after its answer, a Chat's write is asked.
+      // In a Chat only `performGranted` acts on a Connection's Grant; asked after its answer, a Chat's write is asked.
       const decision: Decision =
-        onGrant && !grantedOnly && parsed.kind === "integration.call"
+        onGrant && !grantedOnly && !run && parsed.kind === "integration.call"
           ? { outcome: "await_approval" }
           : verdict;
       // Asking keeps the record as it is: an unanswered request stays open with what the student was shown.

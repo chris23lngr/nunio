@@ -17,7 +17,8 @@ import { deadline, hhmm } from "@nunio/planning";
 import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 import type { Context } from "hono";
 import type { AppBindings } from "./app.js";
-import { ActionShown, Approval, approvalsOf } from "./approvals.js";
+import { ActionShown, RunApproval, runApprovalsOf } from "./approvals.js";
+import { UnconfirmedWrite, unconfirmedWritesOf } from "./integration-writes.js";
 import {
   archivedOutcomes,
   body,
@@ -1160,9 +1161,14 @@ export function registerAgentRoutes(routes: OpenAPIHono<AppBindings>) {
             summaryGoneReason: GoneReason,
             verlauf: z.array(VerlaufEntrySchema),
             approvals: z
-              .array(Approval)
+              .array(RunApproval)
               .describe(
                 "Its open, unexpired Approvals (Freigaben), each as nunio renders the Action, never as the model put it.",
+              ),
+            unconfirmed: z
+              .array(UnconfirmedWrite)
+              .describe(
+                "Its Integration writes nunio could not confirm, which stopped it; only the student resolves them.",
               ),
           }).openapi("ActivityRunDetail"),
           "The Run, with its cost, summary, Verlauf and open Approvals.",
@@ -1193,7 +1199,14 @@ export function registerAgentRoutes(routes: OpenAPIHono<AppBindings>) {
                 }
               : entry,
           ),
-          approvals: await approvalsOf(c, p, { runId }),
+          approvals: await runApprovalsOf(c, p, runId),
+          unconfirmed: await unconfirmedWritesOf(
+            c,
+            p,
+            await c
+              .get("delegation")
+              .history(p, { status: "unconfirmed", runId }),
+          ),
         },
         200,
       );

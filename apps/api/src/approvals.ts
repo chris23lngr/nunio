@@ -2,12 +2,19 @@ import type { OpenAPIHono } from "@hono/zod-openapi";
 import { createRoute, z } from "@hono/zod-openapi";
 import type { ActionOutcome, ActionRecord, Principal } from "@nunio/delegation";
 import {
+  NotGrantableError,
   principal,
   StaleApprovalError,
   UnknownActionError,
 } from "@nunio/delegation";
+import type { Connections } from "@nunio/integrations";
 import type { Context } from "hono";
 import type { AppBindings } from "./app.js";
+import {
+  IntegrationWrite,
+  namedWrites,
+  toolGrantable,
+} from "./integration-writes.js";
 import {
   body,
   Done,
@@ -35,6 +42,39 @@ export const Approval = z
       .describe("The Agent whose Run asked; null for a Chat."),
   })
   .openapi("Approval");
+
+/** A write through a Connection a Run asks, as its card in Freigaben shows it (the Chat's card, ADR-0010). */
+const IntegrationApproval = IntegrationWrite.extend({
+  tool: IntegrationWrite.shape.tool.extend({
+    grantable: z
+      .boolean()
+      .describe(
+        "Whether the card offers „künftig immer erlauben“: a plain write, never one that always asks.",
+      ),
+  }),
+  arguments: z
+    .record(z.string(), z.unknown())
+    .describe(
+      "Every argument of the exact Action, opened while it awaits the student, to show as plain text.",
+    ),
+  taintedBy: z
+    .array(z.string().nullable())
+    .describe(
+      "The Integrations, by name, whose content the Run read before this write, which made it ask though the tool is Immer erlaubt; null for a Connection Disconnected before it was asked; empty when that didn't cause the ask.",
+    ),
+}).openapi("IntegrationApproval");
+/** One of a Run's open Approvals (Freigaben): a Plan Action's or an Integration write's. */
+export const RunApproval = Approval.extend({
+  action: z
+    .lazy(() => ActionShown)
+    .nullable()
+    .describe(
+      "The exact Plan Action, as the student confirms it (ADR-0010); null for an Integration write.",
+    ),
+  write: IntegrationApproval.nullable().describe(
+    "The exact Integration write, as the student confirms it; null for a Plan Action.",
+  ),
+}).openapi("RunApproval");
 
 type PlanView = Awaited<ReturnType<AppBindings["Variables"]["plan"]["view"]>>;
 
@@ -207,41 +247,118 @@ export async function performApproved(
   };
 }
 
-/** The Actions awaiting the student's Approval, or those of one Run, each as the exact Action the card shows. */
-export async function approvalsOf(
+/** The Actions awaiting the student's Approval, or those of one Run; an expired Approval no longer counts. */
+async function openApprovals(
   c: Context<AppBindings>,
   p: Principal,
   q: { runId?: string } = {},
 ) {
   const now = new Date();
-  // An expired Approval no longer counts; a Chat's has no Run to close it, so it is left out here (ADR-0019). A
-  // Chat's Integration write is asked only on its card in the Chat until Freigaben show Integration cards (#301).
-  const asking = (
+  return (
     await c.get("delegation").history(p, { status: "awaiting_approval", ...q })
-  ).filter(
-    (a) =>
-      a.approval &&
-      a.approval.expiresAt > now &&
-      (a.kind !== "integration.call" || !!a.runId),
-  );
-  if (!asking.length) return [];
-  const plan = await c.get("plan").view(p);
+  ).filter((a) => a.approval && a.approval.expiresAt > now);
+}
+
+/** The names of the Agents whose Runs asked, by id. */
+async function agentNames(
+  c: Context<AppBindings>,
+  p: Principal,
+  records: readonly ActionRecord[],
+) {
   const agents = new Map<string, string>();
   for (const id of new Set(
-    asking.flatMap((a) => (a.agentId ? [a.agentId] : [])),
+    records.flatMap((a) => (a.agentId ? [a.agentId] : [])),
   )) {
     const r = await c.get("agents").view(p, id);
     if (r) agents.set(id, r.name);
   }
+  return agents;
+}
+
+const approvalOf = (a: ActionRecord, agents: Map<string, string>) => ({
+  actionId: a.id,
+  fingerprint: a.approval!.fingerprint,
+  expiresAt: a.approval!.expiresAt,
+  agent: a.agentId
+    ? { id: a.agentId, name: agents.get(a.agentId) ?? "" }
+    : null,
+});
+
+/**
+ * The Plan Actions awaiting the student's Approval, each as the exact Action the card shows. A Chat's expired one has
+ * no Run to close it, so it is left out here (ADR-0019). An Integration write is asked on its own card: in its Chat,
+ * or in its Run's Freigaben.
+ */
+export async function approvalsOf(c: Context<AppBindings>, p: Principal) {
+  const asking = (await openApprovals(c, p)).filter(
+    (a) => a.kind !== "integration.call",
+  );
+  if (!asking.length) return [];
+  const plan = await c.get("plan").view(p);
+  const agents = await agentNames(c, p, asking);
   return asking.map((a: ActionRecord) => ({
-    actionId: a.id,
+    ...approvalOf(a, agents),
     action: describeAction(plan, a.kind, a.args),
-    fingerprint: a.approval!.fingerprint,
-    expiresAt: a.approval!.expiresAt,
-    agent: a.agentId
-      ? { id: a.agentId, name: agents.get(a.agentId) ?? "" }
-      : null,
   }));
+}
+
+/**
+ * A Run's open Approvals (Freigaben), Plan Actions and Integration writes alike, each as the exact Action its card
+ * shows. An Integration write's arguments are opened from the sealed Action; one that can't be opened, its Connection
+ * gone, is left out.
+ */
+export async function runApprovalsOf(
+  c: Context<AppBindings>,
+  p: Principal,
+  runId: string,
+) {
+  const asking = await openApprovals(c, p, { runId });
+  if (!asking.length) return [];
+  const plan = asking.some((a) => a.kind !== "integration.call")
+    ? await c.get("plan").view(p)
+    : null;
+  const agents = await agentNames(c, p, asking);
+  const named = await namedWrites(c, asking);
+  const connections = new Map<string, ReturnType<Connections["read"]>>();
+  const shown = await Promise.all(
+    asking.map(async (a) => {
+      if (a.kind !== "integration.call")
+        return {
+          ...approvalOf(a, agents),
+          action: describeAction(plan!, a.kind, a.args),
+          write: null,
+        };
+      const write = named.get(a.id);
+      const intent = await c.get("delegation").intentOf(p, a);
+      if (!write || intent?.kind !== "integration.call") return null;
+      return {
+        ...approvalOf(a, agents),
+        action: null,
+        write: {
+          ...write,
+          // As the catalog has the tool now: one reclassified since the card was asked offers no grant.
+          tool: {
+            ...write.tool,
+            grantable: await toolGrantable(
+              c,
+              p,
+              {
+                integrationKey: intent.integrationKey,
+                toolName: intent.toolName,
+              },
+              connections,
+            ),
+          },
+          arguments: intent.arguments,
+          taintedBy:
+            a.approval!.taintedBy?.map(
+              (tainting) => tainting.integration?.name ?? null,
+            ) ?? [],
+        },
+      };
+    }),
+  );
+  return shown.filter((approval) => approval !== null);
 }
 
 export function registerApprovalRoutes(routes: OpenAPIHono<AppBindings>) {
@@ -274,6 +391,12 @@ export function registerApprovalRoutes(routes: OpenAPIHono<AppBindings>) {
             z.object({
               decision: z.literal("approve"),
               fingerprint: z.string(),
+              grant: z
+                .literal(true)
+                .optional()
+                .describe(
+                  "„künftig immer erlauben“: approves and sets the write tool to Immer erlaubt in one step; only for a grantable Integration write.",
+                ),
             }),
             z.object({ decision: z.literal("deny") }),
           ]),
@@ -286,6 +409,10 @@ export function registerApprovalRoutes(routes: OpenAPIHono<AppBindings>) {
           ErrorBody,
           "Nothing was approved: the Action changed since the student was shown it (error changed), the request expired (error expired), or it was already answered or shown with another fingerprint (error stale).",
         ),
+        422: json(
+          ErrorBody,
+          "not_grantable: `grant` for an Action whose tool can't be Immer erlaubt (a Plan Action, a write that always asks, or one nunio no longer offers); nothing was decided.",
+        ),
       },
     }),
     async (c) => {
@@ -293,19 +420,42 @@ export function registerApprovalRoutes(routes: OpenAPIHono<AppBindings>) {
       if (!p) return c.json({ error: "unauthorized" }, 401);
       const { actionId } = c.req.valid("param");
       const decision = c.req.valid("json");
+      const grant = decision.decision === "approve" && decision.grant;
+      // Only a write nunio lets be Immer erlaubt can be granted from its card; nothing is decided otherwise.
+      if (grant) {
+        const [asked] = await c
+          .get("delegation")
+          .history(p, { ids: [actionId] });
+        if (!asked) return c.json({ error: "gone" }, 404);
+        if (
+          asked.kind !== "integration.call" ||
+          !(await toolGrantable(
+            c,
+            p,
+            asked.args as { integrationKey: string; toolName: string },
+          ))
+        )
+          return c.json({ error: "not_grantable" }, 422);
+      }
       let record: ActionRecord;
       try {
-        record = await c
-          .get("delegation")
-          .decide(
-            p,
-            decision.decision === "approve"
-              ? { kind: "approve", actionId, fingerprint: decision.fingerprint }
-              : { kind: "deny", actionId },
-          );
+        record = await c.get("delegation").decide(
+          p,
+          decision.decision === "approve"
+            ? {
+                kind: "approve",
+                actionId,
+                fingerprint: decision.fingerprint,
+                ...(grant && { grant: true }),
+              }
+            : { kind: "deny", actionId },
+        );
       } catch (error) {
         if (error instanceof UnknownActionError)
           return c.json({ error: "gone" }, 404);
+        // The tool was reclassified or re-reviewed since the card was shown: nothing was decided.
+        if (error instanceof NotGrantableError)
+          return c.json({ error: "not_grantable" }, 422);
         // The card was not the open request: another fingerprint, or already answered or expired.
         if (error instanceof StaleApprovalError)
           return c.json({ error: "stale" }, 409);

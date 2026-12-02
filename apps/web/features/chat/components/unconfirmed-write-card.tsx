@@ -22,7 +22,7 @@ export function UnconfirmedWriteCard({
   focus?: boolean;
   onResolve: (resolution: "happened" | "did_not_happen") => void;
 }) {
-  const { integration, tool } = write;
+  const { integration } = write;
   return (
     <ComposerCard
       icon={
@@ -59,10 +59,24 @@ export function UnconfirmedWriteCard({
         </>
       }
     >
-      {write.arguments ? (
-        <Arguments
-          entries={headlineFirst(write.arguments, tool.headlineArgument)}
-        />
+      <UnconfirmedWriteDetails write={write} />
+    </ComposerCard>
+  );
+}
+
+/**
+ * What an Unconfirmed write's card shows beneath its question, at the composer and in an Agent's Freigaben alike:
+ * every argument, or the placeholder once its Connection is Disconnected, and where to check.
+ */
+export function UnconfirmedWriteDetails({
+  write: { integration, tool, arguments: args },
+}: {
+  write: Pick<UnconfirmedWrite, "integration" | "tool" | "arguments">;
+}) {
+  return (
+    <>
+      {args ? (
+        <Arguments entries={headlineFirst(args, tool.headlineArgument)} />
       ) : (
         <p className="text-base-500">Inhalt aus einer getrennten Verbindung</p>
       )}
@@ -73,10 +87,13 @@ export function UnconfirmedWriteCard({
         </span>{" "}
         nunio versucht es nicht noch einmal.
       </p>
-    </ComposerCard>
+    </>
   );
 }
 
 /** The question an Unconfirmed write asks, such as "Ist „Seite anlegen“ in Testnotizen passiert?". */
-export const unconfirmedQuestion = ({ integration, tool }: UnconfirmedWrite) =>
+export const unconfirmedQuestion = ({
+  integration,
+  tool,
+}: Pick<UnconfirmedWrite, "integration" | "tool">) =>
   `Ist „${tool.label}“ in ${integration.name} passiert?`;
