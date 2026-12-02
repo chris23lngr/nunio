@@ -96,7 +96,7 @@ describe("sending through SMTP", () => {
       expect(result).toMatchObject({ status: "done", effect: { messageId } });
       const text = (result as { result: string }).result;
       expect(text).toMatch(
-        /^Sent\. nunio could not save a copy in the student's Sent folder; the mail was sent all the same\.\n<<<BEGIN untrusted/,
+        /^Sent\. nunio could not confirm a copy in the student's Sent folder; the mail was sent all the same\.\n<<<BEGIN untrusted/,
       );
       expect(text).toContain(messageId);
     } finally {

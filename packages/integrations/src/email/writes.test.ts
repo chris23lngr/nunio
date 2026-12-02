@@ -187,7 +187,7 @@ describe("email.send", () => {
 
     expect(result).toMatchObject({ status: "done" });
     expect((result as { result: string }).result).toMatch(
-      /^Sent\. nunio could not save a copy in the student's Sent folder; the mail was sent all the same\./,
+      /^Sent\. nunio could not confirm a copy in the student's Sent folder; the mail was sent all the same\./,
     );
     expect(await mail.messages(lenz!, "INBOX")).toHaveLength(1);
     expect(await mail.messages(student, "Sent")).toEqual([]);

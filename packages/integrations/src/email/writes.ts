@@ -550,7 +550,7 @@ function submit(
 async function saveSentCopy(
   mailbox: SendingMailbox,
   raw: Buffer,
-  options: Omit<ImapOptions, "signal">,
+  options: ImapOptions,
 ): Promise<"saved" | "filed_by_provider" | "missing"> {
   if (mailbox.filesOwnSentCopy) return "filed_by_provider";
   try {
@@ -565,7 +565,14 @@ async function saveSentCopy(
           ? "saved"
           : "missing";
       },
-      { ...options, signal: AbortSignal.timeout(SENT_COPY_TIMEOUT_MS) },
+      {
+        ...options,
+        // Within the gate's time too: the write is done either way.
+        signal: AbortSignal.any([
+          options.signal,
+          AbortSignal.timeout(SENT_COPY_TIMEOUT_MS),
+        ]),
+      },
     );
   } catch {
     return "missing";
@@ -576,7 +583,7 @@ const copyLine = {
   saved: "A copy is in the student's Sent folder.",
   filed_by_provider: "The mail provider files the copy in Sent itself.",
   missing:
-    "nunio could not save a copy in the student's Sent folder; the mail was sent all the same.",
+    "nunio could not confirm a copy in the student's Sent folder; the mail was sent all the same.",
 };
 
 const failed = (
@@ -655,7 +662,11 @@ export async function writeEmail(
     );
   // A server that replaces the Message-ID names the one the mail carries now.
   const messageId = submitted.serverMessageId ?? composed.messageId;
-  const copy = await saveSentCopy(mailbox, composed.raw, { fakes, lookup });
+  const copy = await saveSentCopy(mailbox, composed.raw, {
+    fakes,
+    lookup,
+    signal,
+  });
   return {
     status: "done",
     effect: { messageId },
