@@ -21,7 +21,7 @@ import { connect, listedTools } from "./reads.js";
 const usage =
   "Usage: integration-catalog-cli.js <command>; requires OPERATOR_DATABASE_URL\n" +
   "  observe <integration>   sign in with a staff account and print each live tool's definition and hash\n" +
-  "  drift                   list the tools listings found new, changed or removed that are not reviewed yet";
+  "  drift                   list the tools listings found new, changed or gone that are not reviewed yet";
 const [command, ...args] = process.argv.slice(2);
 const databaseURL = process.env.OPERATOR_DATABASE_URL;
 if (!command || !databaseURL) {
@@ -145,6 +145,10 @@ try {
       throw new Refused(
         `${integration.key}'s tools are nunio's own; there is no server to observe`,
       );
+    if (integration.registration === "preregistered")
+      throw new Refused(
+        `${integration.key} signs in with a pre-registered client; observe can only register its own through DCR`,
+      );
     const accessToken = await signIn({
       ...integration,
       mcpUrl: integration.mcpUrl,
@@ -208,15 +212,22 @@ try {
         integrationKey: true,
         name: true,
         definitionHash: true,
-        withheldAt: true,
+        reviewedAt: true,
       },
     });
     for (const o of observations) {
       const pin = tools.find(
         (t) => t.integrationKey === o.integrationKey && t.name === o.toolName,
       );
-      // Reviewed once the tool is classified and no longer withheld; a new one, once it has a row.
-      if (pin ? pin.withheldAt === null : o.definitionHash === null) continue;
+      // Reviewed: a new tool once it has a row; a pinned one once pinned to what was seen, or reviewed after it was last
+      // seen.
+      if (
+        pin
+          ? o.definitionHash === pin.definitionHash ||
+            (pin.reviewedAt !== null && o.lastSeenAt <= pin.reviewedAt)
+          : o.definitionHash === null
+      )
+        continue;
       console.log(
         JSON.stringify({
           integration: o.integrationKey,

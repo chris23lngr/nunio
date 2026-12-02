@@ -182,16 +182,20 @@ interface WriteOptions {
   answerTimeoutMs?: number;
 }
 
-/** Logs a fault, such as missing master keys or a database error, to be fixed; nothing was sent. */
+/**
+ * Logs a fault, such as missing master keys or a database error, to be fixed; nothing was sent. Only its name and
+ * code: a message may quote what the server sent.
+ */
 function logUnexpected(error: unknown) {
-  if (!expected(error))
-    console.error(
-      JSON.stringify({
-        msg: "an Integration write could not be opened",
-        error: error instanceof Error ? error.name : typeof error,
-        message: error instanceof Error ? error.message : undefined,
-      }),
-    );
+  if (expected(error)) return;
+  const code = (error as { code?: unknown } | null)?.code;
+  console.error(
+    JSON.stringify({
+      msg: "an Integration write could not be opened",
+      error: error instanceof Error ? error.name : typeof error,
+      ...((typeof code === "string" || typeof code === "number") && { code }),
+    }),
+  );
 }
 
 /**

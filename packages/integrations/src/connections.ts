@@ -68,11 +68,20 @@ function toSummary(row: {
   accountLabel: string;
   folders: string[];
   agentTools: { toolName: string; agent: { id: string; name: string } }[];
-  integration: { tools: { name: string; class: string; chatOnly: boolean }[] };
+  integration: {
+    tools: {
+      name: string;
+      class: string;
+      chatOnly: boolean;
+      withheldAt: Date | null;
+    }[];
+  };
 }): ConnectionSummary {
-  // Ending an Agent deletes its rows; a tool on that nunio no longer offers to an Agent doesn't count.
+  // Ending an Agent deletes its rows; a tool on that nunio no longer offers to an Agent, or withholds, doesn't count.
   const offered = new Set(
-    row.integration.tools.filter(isAgentTool).map((tool) => tool.name),
+    row.integration.tools
+      .filter((tool) => isAgentTool(tool) && tool.withheldAt === null)
+      .map((tool) => tool.name),
   );
   const agents = new Map(
     row.agentTools
@@ -345,7 +354,14 @@ export function createConnections({
             ...agentTools,
             integration: {
               select: {
-                tools: { select: { name: true, class: true, chatOnly: true } },
+                tools: {
+                  select: {
+                    name: true,
+                    class: true,
+                    chatOnly: true,
+                    withheldAt: true,
+                  },
+                },
               },
             },
           },
@@ -405,9 +421,11 @@ export function createConnections({
           where: { integrationKey },
         });
         if (!connection) return { ok: false, reason: "gone" };
-        const tool = await tx.integrationTool.findUnique({
-          where: { integrationKey_name: { integrationKey, name: toolName } },
-        });
+        // Shared-locked, so a listing withholding it meanwhile waits for this Grant, or this sees it withheld.
+        const [tool] = await tx.$queryRaw<
+          { class: string; chatOnly: boolean; withheldAt: Date | null }[]
+        >`SELECT "class", "chatOnly", "withheldAt" FROM "integration_tool"
+          WHERE "integrationKey" = ${integrationKey} AND "name" = ${toolName} FOR SHARE`;
         if (
           !tool ||
           tool.withheldAt !== null ||

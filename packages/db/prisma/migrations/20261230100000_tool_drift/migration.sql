@@ -1,10 +1,11 @@
--- Drift (#295, #262): a listing that finds a pinned tool changed or gone withholds it until staff review it. The review
--- migration sets the class and pin and clears "withheldAt"; the runtime may only set it.
+-- Drift (#295, #262): a listing that finds a pinned tool's definition changed withholds it for every student until staff
+-- review it. The review migration sets the class and pin and clears "withheldAt"; the runtime may only set it.
 ALTER TABLE "integration_tool" ADD COLUMN "withheldAt" TIMESTAMP(3);
 
 GRANT UPDATE ("withheldAt") ON "integration_tool" TO nunio_runtime;
 
--- What a listing found differing from the pins: one row per tool and definition, a removal having neither.
+-- What a listing found differing from the pins: one row per tool and definition, a removal having neither, and a
+-- definition over nunio's size limit only its hash. The runtime keeps the latest few of each tool.
 CREATE TABLE "integration_tool_observation" (
     "id" TEXT NOT NULL,
     "integrationKey" TEXT NOT NULL,
@@ -15,7 +16,7 @@ CREATE TABLE "integration_tool_observation" (
     "lastSeenAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "integration_tool_observation_pkey" PRIMARY KEY ("id"),
-    CONSTRAINT "integration_tool_observation_definition_check" CHECK (("definitionHash" IS NULL) = ("definition" IS NULL)),
+    CONSTRAINT "integration_tool_observation_definition_check" CHECK ("definitionHash" IS NOT NULL OR "definition" IS NULL),
     CONSTRAINT "integration_tool_observation_definitionHash_check" CHECK ("definitionHash" ~ '^[0-9a-f]{64}$')
 );
 
@@ -25,25 +26,17 @@ CREATE UNIQUE INDEX "integration_tool_observation_integrationKey_toolName_defini
 
 ALTER TABLE "integration_tool_observation" ADD CONSTRAINT "integration_tool_observation_integrationKey_fkey" FOREIGN KEY ("integrationKey") REFERENCES "integration"("key") ON DELETE RESTRICT ON UPDATE CASCADE;
 
-GRANT SELECT, INSERT ON "integration_tool_observation" TO nunio_runtime;
+GRANT SELECT, INSERT, DELETE ON "integration_tool_observation" TO nunio_runtime;
 GRANT UPDATE ("lastSeenAt") ON "integration_tool_observation" TO nunio_runtime;
 
--- Ends every student's Grants on an Integration's tool (#280): when a listing finds the server dropped it, and when a
--- review migration reclassifies it away from `write`, the only grantable class. It spans students, like the other
--- SECURITY DEFINER functions, so the runtime can end them from one student's listing.
-CREATE FUNCTION "end_tool_grants"("integrationKey" TEXT, "toolName" TEXT) RETURNS void
-  LANGUAGE sql SECURITY DEFINER SET search_path = public
-  AS $$
-    DELETE FROM "grant" g USING "connection" c
-    WHERE g."connectionId" = c."id" AND c."integrationKey" = $1 AND g."toolName" = $2
-  $$;
-REVOKE ALL ON FUNCTION "end_tool_grants"(TEXT, TEXT) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION "end_tool_grants"(TEXT, TEXT) TO nunio_runtime;
-
-CREATE FUNCTION "end_reclassified_grants"() RETURNS trigger
+-- A review migration that reclassifies a tool away from `write`, the only grantable class, or deletes a write tool's
+-- row ends its Grants for every student (#280). It runs as the migration role, which must bypass forced RLS on "grant"
+-- (see docs/operations/environments.md).
+CREATE FUNCTION "end_tool_grants"() RETURNS trigger
   LANGUAGE plpgsql AS $$
 BEGIN
-  PERFORM "end_tool_grants"(NEW."integrationKey", NEW."name");
+  DELETE FROM "grant" g USING "connection" c
+  WHERE g."connectionId" = c."id" AND c."integrationKey" = OLD."integrationKey" AND g."toolName" = OLD."name";
   RETURN NULL;
 END;
 $$;
@@ -51,4 +44,9 @@ $$;
 CREATE TRIGGER "integration_tool_reclassified"
   AFTER UPDATE OF "class" ON "integration_tool"
   FOR EACH ROW WHEN (OLD."class" = 'write' AND NEW."class" <> 'write')
-  EXECUTE FUNCTION "end_reclassified_grants"();
+  EXECUTE FUNCTION "end_tool_grants"();
+
+CREATE TRIGGER "integration_tool_deleted"
+  AFTER DELETE ON "integration_tool"
+  FOR EACH ROW WHEN (OLD."class" = 'write')
+  EXECUTE FUNCTION "end_tool_grants"();

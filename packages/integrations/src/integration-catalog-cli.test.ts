@@ -172,30 +172,40 @@ describe("the Integration catalog command", () => {
     expect(unknown.stderr).toContain("No Integration nope");
   });
 
-  it("lists what listings found that is not reviewed yet: new tools, and changed or removed ones still withheld", async () => {
+  it("lists what listings found that is not reviewed yet: new tools, and tools changed or gone since their review", async () => {
     const definition = { description: "Neu.", inputSchema: { type: "object" } };
-    const observe = (toolName: string, seen: typeof definition | null) =>
+    const observe = (
+      toolName: string,
+      seen: { hash: string | null; definition?: object },
+      lastSeenAt = new Date(),
+    ) =>
       admin.integrationToolObservation.create({
         data: {
           id: randomUUID(),
           integrationKey: "testnotizen",
           toolName,
-          definitionHash: seen && definitionHash(seen),
-          definition: seen ?? undefined,
+          definitionHash: seen.hash,
+          definition: seen.definition,
+          firstSeenAt: lastSeenAt,
+          lastSeenAt,
         },
       });
-    await observe("notes.archive", definition);
-    await observe("notes.create_page", definition);
-    await observe("notes.share", null);
-    // Reviewed since: re-pinned, and no longer withheld.
-    await observe("notes.read", definition);
-    await admin.integrationTool.updateMany({
-      where: {
-        integrationKey: "testnotizen",
-        name: { in: ["notes.create_page", "notes.share"] },
-      },
-      data: { withheldAt: new Date() },
-    });
+    const changed = { hash: definitionHash(definition), definition };
+    await observe("notes.archive", changed);
+    await observe("notes.create_page", changed);
+    await observe("notes.share", { hash: null });
+    // Reviewed since: re-pinned to what was seen, or last seen before the review.
+    const { definitionHash: readPin } =
+      await admin.integrationTool.findUniqueOrThrow({
+        where: {
+          integrationKey_name: {
+            integrationKey: "testnotizen",
+            name: "notes.read",
+          },
+        },
+      });
+    await observe("notes.read", { hash: readPin, definition });
+    await observe("notes.search", changed, new Date(Date.now() - 86_400_000));
 
     try {
       const { code, stdout, stderr } = await catalog("drift");
@@ -220,6 +230,36 @@ describe("the Integration catalog command", () => {
     } finally {
       await admin.integrationToolObservation.deleteMany({});
       await seedIntegrationCatalog(admin, fake);
+    }
+  });
+
+  it("refuses to observe an Integration registered with a pre-registered client, which it can't sign in with", async () => {
+    await admin.integration.update({
+      where: { key: "testnotizen" },
+      data: {
+        registration: "preregistered",
+        clientIdSecret: "TESTNOTIZEN_CLIENT_ID",
+        clientSecretSecret: "TESTNOTIZEN_CLIENT_SECRET",
+      },
+    });
+
+    try {
+      const refused = await catalog("observe", "testnotizen");
+
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain(
+        "testnotizen signs in with a pre-registered client; observe can only register its own through DCR",
+      );
+      expect(refused.stderr).not.toContain("Sign in with a staff account");
+    } finally {
+      await admin.integration.update({
+        where: { key: "testnotizen" },
+        data: {
+          registration: "cimd",
+          clientIdSecret: null,
+          clientSecretSecret: null,
+        },
+      });
     }
   });
 });

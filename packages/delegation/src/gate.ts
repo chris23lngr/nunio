@@ -806,11 +806,15 @@ export function createGate({
       where: { id: connectionId },
       include: { integration: { select: { status: true } } },
     });
-    const tool =
-      connection?.integration.status === "offered" &&
-      (await tx.integrationTool.findFirst({
-        where: { integrationKey, name: toolName, withheldAt: null },
-      }));
+    // Shared-locked, so a listing withholding it meanwhile waits for this Grant, or this sees it withheld (#295).
+    const [tool] =
+      connection?.integration.status === "offered"
+        ? await tx.$queryRaw<
+            { class: string; chatOnly: boolean; definitionHash: string }[]
+          >`SELECT "class", "chatOnly", "definitionHash" FROM "integration_tool"
+            WHERE "integrationKey" = ${integrationKey} AND "name" = ${toolName} AND "withheldAt" IS NULL
+            FOR SHARE`
+        : [];
     // The student grants the definition the card was asked under, never one re-reviewed since.
     if (
       !tool ||

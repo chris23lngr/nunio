@@ -94,6 +94,34 @@ describe("an Integration write", () => {
     expect(callsTo("notes.create_page")).toBe(before);
   });
 
+  it("logs only the name of an unexpected failure, never its message, which may quote the server", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const access = {
+      ...fixedAccess(async () => ({
+        mcpUrl: fake.mcpUrl,
+        transport: "http",
+        accessToken,
+      })),
+      offered: async () => {
+        throw new RangeError("the server said: Lea's secret page");
+      },
+    };
+
+    try {
+      const result = await callMcpWrite(access, "notes.create_page", page, {
+        fakes: true,
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      expect(result).toMatchObject({ status: "rejected", detail: "not_sent" });
+      const lines = logged.mock.calls.map((args) => String(args[0]));
+      expect(lines.some((line) => line.includes("RangeError"))).toBe(true);
+      expect(lines.join("\n")).not.toContain("secret");
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
   it.each<[string, McpFault, string]>([
     [
       "a tool error",

@@ -61,7 +61,10 @@ export interface McpAccess {
     cause: "unauthorized" | "insufficient_scope",
     used: McpServer,
   ): Promise<void>;
-  /** Checks the server's listing against the pins (see `checkTools`): the tools nunio offers of it. */
+  /**
+   * Checks the server's listing against the pins (see `checkTools`): the tools nunio offers of it. Throws `Unavailable`
+   * for a listing that left out most pinned tools.
+   */
   offered(listed: readonly ListedTool[]): Promise<Set<string>>;
 }
 
@@ -496,15 +499,24 @@ export function connectionAccess(
       );
     },
     refreshed: (stale) => refresh(stale.accessToken),
-    offered: (listed) =>
-      withOwner(db, p, async (tx) => {
-        const row = await tx.connection.findFirst({
+    async offered(listed) {
+      const row = await withOwner(db, p, (tx) =>
+        tx.connection.findFirst({
           where: { id: connectionId },
           select: { integrationKey: true },
-        });
-        if (!row) throw new Unavailable();
-        return checkTools(tx, row.integrationKey, listed);
-      }),
+        }),
+      );
+      if (!row) throw new Unavailable();
+      const offered = await checkTools(
+        db,
+        p,
+        { integrationKey: row.integrationKey, connectionId },
+        listed,
+      );
+      // A listing that left out most pinned tools failed: the session can't be used.
+      if (!offered) throw new Unavailable();
+      return offered;
+    },
     async refused(cause, used) {
       const credential = sealedOf.get(used);
       if (!credential) return;
