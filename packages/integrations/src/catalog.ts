@@ -59,10 +59,10 @@ export function createCatalog({ db }: { db: PrismaClient }) {
         select: { key: true, name: true, logo: true },
       });
     },
-    /** An Integration's classified tools, by name. */
+    /** An Integration's classified tools, by name; one withheld until reviewed since it drifted is left out (#295). */
     async tools(integrationKey: string): Promise<CatalogTool[]> {
       const rows = await db.integrationTool.findMany({
-        where: { integrationKey },
+        where: { integrationKey, withheldAt: null },
         orderBy: { name: "asc" },
       });
       return rows.map((row) => ({

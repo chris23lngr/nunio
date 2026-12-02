@@ -63,7 +63,7 @@ export async function tokenFrom(server: FakeMcpServer) {
 
 /**
  * A Connection's access that hands out `server` and refreshes to the same token, so a second 401 is refused for good;
- * `refusals` records each cause it was told.
+ * `refusals` records each cause it was told. It offers every tool the server lists, as if each were pinned so.
  */
 export function fixedAccess(
   server: () => Promise<McpServer>,
@@ -75,6 +75,7 @@ export function fixedAccess(
     async refused(cause) {
       refusals.push(cause);
     },
+    offered: async (listed) => new Set(listed.map((tool) => tool.name)),
     refusals,
   };
 }

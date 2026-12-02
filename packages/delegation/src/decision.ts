@@ -27,7 +27,7 @@ export type Refusal =
   | "run_ended"
   /** An Integration Action's Connection Needs reconnection. */
   | "needs_reconnection"
-  /** An Integration tool nunio doesn't offer now (unclassified, removed, blocked or not a write), or a Chat-only one in a Run. */
+  /** An Integration tool nunio doesn't offer now (unclassified, withheld, removed, blocked or not a write), or a Chat-only one in a Run. */
   | "tool_unavailable"
   /** A Chat turn's write after one of its writes became Unconfirmed: the turn takes no further write (ADR-0028). */
   | "unconfirmed";

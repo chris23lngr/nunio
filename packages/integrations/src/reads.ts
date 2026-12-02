@@ -19,6 +19,7 @@ import {
   setNeedsReconnection,
   Unavailable,
 } from "./access.js";
+import type { ListedTool } from "./drift.js";
 import type { MailServer } from "./email/providers.js";
 import type { ReadableMailbox } from "./email/reads.js";
 import { openEmailReads } from "./email/reads.js";
@@ -183,7 +184,7 @@ const noStreamableHttp = (error: unknown) =>
 
 /**
  * Opens an MCP client to the server, over Streamable HTTP with SSE as the fallback, or SSE when the row says so, in
- * the time left until `until`. Listing the server's tools against the pins comes with drift (#295).
+ * the time left until `until`.
  */
 export async function connect(
   server: McpServer,
@@ -221,6 +222,37 @@ export async function connect(
     if (!noStreamableHttp(error)) throw error;
     return open("sse");
   }
+}
+
+/** What the model is told of a call to a tool nunio withheld or that the server dropped (#295). */
+export const TOOL_UNAVAILABLE_TEXT =
+  "nunio doesn't offer this tool now. Nothing was sent; answer without it.";
+
+/** Lists the server's tools, every page, in the time left until `until`. */
+export async function listedTools(
+  client: MCPClient,
+  { signal, until }: { signal: AbortSignal; until: number },
+): Promise<ListedTool[]> {
+  const listed: ListedTool[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await client.listTools({
+      ...(cursor && { params: { cursor } }),
+      options: { signal, timeout: remaining(until) },
+    });
+    listed.push(...page.tools);
+    cursor = page.nextCursor;
+  } while (cursor);
+  return listed;
+}
+
+/** Lists the server's tools and checks them against the pins: the tools nunio offers of them (#295). */
+export async function offeredTools(
+  client: MCPClient,
+  access: Pick<McpAccess, "offered">,
+  deadline: { signal: AbortSignal; until: number },
+): Promise<Set<string>> {
+  return access.offered(await listedTools(client, deadline));
 }
 
 /** What nunio makes of a failed read: the service's own error, a refusal not worth retrying, or one worth a retry. */
@@ -263,6 +295,12 @@ const lostConnection = (error: unknown) =>
   !(error instanceof DeadlinePassed) &&
   !(MCPClientError.isInstance(error) && error.statusCode !== undefined);
 
+/** An open MCP session: its client, and the tools nunio offers of the server's listing. */
+interface OpenSession {
+  client: MCPClient;
+  offered: Set<string>;
+}
+
 /** A read that found the Connection needs reconnection; it is marked so and never retried. */
 const needsReconnection = (): ReadResult => ({
   outcome: "failed",
@@ -287,17 +325,29 @@ export function openMcpReads(
     timeoutMs?: number;
   },
 ): ReadSession {
-  let client: Promise<MCPClient> | undefined;
+  let client: Promise<OpenSession> | undefined;
   /** The server and token the session's client was opened with. */
   let current: McpServer | undefined;
-  /** The session's client, opened by the first read that needs it, within that read's deadline. */
+  /**
+   * The session's client and the tools nunio offers of the server's listing, opened by the first read that needs it,
+   * within that read's deadline.
+   */
   const opened = (signal: AbortSignal, until: number) => {
     if (client) return client;
     const seen: { ms?: number } = {};
-    const opening: Promise<MCPClient> = retryAfter
+    const opening: Promise<OpenSession> = retryAfter
       .run(seen, async () => {
         current = await access.server();
-        return connect(current, { fakes, timeoutMs, signal, until });
+        const c = await connect(current, { fakes, timeoutMs, signal, until });
+        try {
+          return {
+            client: c,
+            offered: await offeredTools(c, access, { signal, until }),
+          };
+        } catch (error) {
+          void c.close().catch(() => {});
+          throw error;
+        }
       })
       .catch((error: unknown) => {
         // Opened again by the retry or the next read.
@@ -310,9 +360,9 @@ export function openMcpReads(
     return opening;
   };
   /** Closes a client its connection left dead, so the next read opens another. */
-  const discard = (dead: Promise<MCPClient>) => {
+  const discard = (dead: Promise<OpenSession>) => {
     if (client === dead) client = undefined;
-    void dead.then((c) => c.close()).catch(() => {});
+    void dead.then((s) => s.client.close()).catch(() => {});
   };
   return {
     async read(toolName, args, { signal }) {
@@ -322,16 +372,20 @@ export function openMcpReads(
         const observed: { ms?: number } = {};
         // The read's time, opening the client included.
         const until = Date.now() + timeoutMs;
-        let used: Promise<MCPClient> | undefined;
+        let used: Promise<OpenSession> | undefined;
         try {
           const called = await retryAfter.run(observed, async () => {
             used = opened(signal, until);
-            return (await used).callTool({
+            const session = await used;
+            if (!session.offered.has(toolName)) return null;
+            return session.client.callTool({
               name: toolName,
               arguments: args,
               options: { signal, timeout: remaining(until) },
             });
           });
+          if (called === null)
+            return { outcome: "failed", text: TOOL_UNAVAILABLE_TEXT };
           // A legacy server's result is a bare `toolResult`.
           const result: ToolResult =
             "toolResult" in called
@@ -390,7 +444,7 @@ export function openMcpReads(
     async close() {
       const open = client;
       client = undefined;
-      await open?.then((c) => c.close()).catch(() => {});
+      await open?.then((s) => s.client.close()).catch(() => {});
     },
   };
 }
