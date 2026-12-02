@@ -10,12 +10,15 @@ import {
 } from "./access.js";
 import type { CatalogIntegration, ToolClass } from "./catalog.js";
 import { isGrantable } from "./catalog.js";
+import { emailConnection } from "./email/connection.js";
 import type { MailboxCheck, MailboxLogin } from "./email/mailbox.js";
 import { checkMailbox, listMailboxFolders } from "./email/mailbox.js";
 import type { MailServer } from "./email/providers.js";
 import { discoverMailbox, mailProviderFor } from "./email/providers.js";
 import type { Lookup } from "./email/servers.js";
 import { mailTls } from "./email/servers.js";
+import type { MailPreview } from "./email/writes.js";
+import { previewEmail } from "./email/writes.js";
 import { createOAuthConnect } from "./oauth.js";
 
 /** A student's Connection as Einstellungen › Verbindungen shows it; never its credentials. */
@@ -481,6 +484,24 @@ export function createConnections({
         }),
       );
       return count === 1 ? { ok: true } : { ok: false, reason: "gone" };
+    },
+
+    /**
+     * What an asked reply or forward through the student's Email Connection will send beyond its arguments, derived
+     * from the original as when it is sent; null for a send, or when the original can't be read now.
+     */
+    mailPreview(
+      p: Principal,
+      connectionId: string,
+      toolName: string,
+      args: Record<string, unknown>,
+    ): Promise<MailPreview | null> {
+      return previewEmail(
+        emailConnection({ db, credentials }, p, connectionId).mailbox,
+        toolName,
+        args,
+        { fakes, lookup },
+      );
     },
 
     /** The university and servers nunio recognises from an address, or "unknown" for the manual form. */

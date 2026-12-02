@@ -170,6 +170,7 @@ const write = (
     decision: null,
     arguments: null,
     taintedBy: [],
+    mail: null,
     ...action,
   },
 });

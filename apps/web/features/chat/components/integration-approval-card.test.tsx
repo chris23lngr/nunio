@@ -10,6 +10,7 @@ const proposal = (
   headlineArgument: string | null = "title",
   grantable = true,
   taintedBy: (string | null)[] = [],
+  mail: NonNullable<IntegrationProposal["action"]>["mail"] = null,
 ): IntegrationProposal => ({
   type: "tool-integrationCall",
   toolCallId: "call-1",
@@ -34,6 +35,7 @@ const proposal = (
     decision: null,
     arguments: args,
     taintedBy,
+    mail,
   },
 });
 const ask = (
@@ -190,4 +192,141 @@ test("never says so on a card the tool always asks for", () => {
   );
 
   expect(screen.queryByText(/Normalerweise/)).toBeNull();
+});
+
+/** A card for one of Email's sends, as the API gives it. */
+const mailCard = (
+  tool: { name: string; label: string; headlineArgument: string },
+  args: Record<string, unknown>,
+  mail: NonNullable<IntegrationProposal["action"]>["mail"] = null,
+  onDecide: (decision: Decision) => void = () => {},
+) => {
+  const base = proposal(args, tool.headlineArgument, false, [], mail);
+  return render(
+    <IntegrationApprovalCard
+      proposal={{
+        ...base,
+        integration: {
+          key: "email",
+          name: "E-Mail",
+          logo: "/integrations/email.svg",
+        },
+        tool: { ...tool, grantable: false },
+      }}
+      position={{ index: 0, total: 1 }}
+      busy={false}
+      onDecide={onDecide}
+    />,
+  );
+};
+
+test("a send shows every recipient, BCC included, the subject and the full body, with the lock line and Senden", async () => {
+  const onDecide = vi.fn();
+  const body = `Hallo Herr Lenz,\n\n${"anbei meine Fragen zur Klausur. ".repeat(100)}\n\nGrüße\nLea`;
+  mailCard(
+    { name: "email.send", label: "Mail senden", headlineArgument: "to" },
+    {
+      subject: "Fragen zur Klausur",
+      body,
+      to: ["lenz@uni.test"],
+      cc: ["tutor@uni.test"],
+      bcc: ["lea.privat@uni.test"],
+    },
+    null,
+    onDecide,
+  );
+
+  const card = screen.getByRole("region", { name: "Freigabe nötig" });
+  within(card).getByRole("heading", { name: "Mail senden?" });
+  expect(
+    [...card.querySelectorAll("dt")].map((term) => term.textContent),
+  ).toEqual(["to", "1", "subject", "body", "cc", "1", "bcc", "1"]);
+  expect(shownUnder("bcc").textContent).toContain("lea.privat@uni.test");
+  expect(shownUnder("body").textContent).toBe(body);
+  within(card).getByText("Vor dem Senden einer Mail fragt nunio immer.");
+  expect(within(card).queryByRole("checkbox")).toBeNull();
+  expect(within(card).queryByRole("button", { name: "Annehmen" })).toBeNull();
+  await userEvent.click(within(card).getByRole("button", { name: "Senden" }));
+  expect(onDecide).toHaveBeenCalledWith("approve");
+});
+
+test("a reply shows the recipients and subject it derives from the original first", () => {
+  mailCard(
+    {
+      name: "email.reply",
+      label: "Auf Mail antworten",
+      headlineArgument: "body",
+    },
+    { messageId: "WyJJTkJPWCIsIjEiLDFd", replyAll: true, body: "Danke!" },
+    {
+      to: ["lenz@uni.test"],
+      cc: ["tutor@uni.test"],
+      subject: "Re: Sprechstunde",
+      body: null,
+      attachments: [],
+    },
+  );
+
+  const card = screen.getByRole("region", { name: "Freigabe nötig" });
+  expect(
+    [...card.querySelectorAll("dt")].map((term) => term.textContent),
+  ).toEqual(["to", "1", "cc", "1", "subject", "body", "messageId", "replyAll"]);
+  expect(shownUnder("subject").textContent).toBe("Re: Sprechstunde");
+  within(card).getByText("Vor dem Senden einer Mail fragt nunio immer.");
+});
+
+test("a forward shows the attachments it carries", () => {
+  mailCard(
+    {
+      name: "email.forward",
+      label: "Mail weiterleiten",
+      headlineArgument: "to",
+    },
+    { messageId: "WyJJTkJPWCIsIjEiLDFd", to: ["tutor@uni.test"] },
+    {
+      to: ["tutor@uni.test"],
+      cc: [],
+      subject: "Fwd: Sprechstunde",
+      body: "Zur Info.\n\n---------- Weitergeleitete Nachricht ----------\nDie Sprechstunde ist verschoben.",
+      attachments: ["Folien.pdf"],
+    },
+  );
+
+  expect(shownUnder("attachments").textContent).toContain("Folien.pdf");
+  expect(shownUnder("body").textContent).toContain(
+    "Die Sprechstunde ist verschoben.",
+  );
+  expect(shownUnder("subject").textContent).toBe("Fwd: Sprechstunde");
+});
+
+test("a reply whose original can't be read now can't be sent, and says why", async () => {
+  const onDecide = vi.fn();
+  mailCard(
+    {
+      name: "email.reply",
+      label: "Auf Mail antworten",
+      headlineArgument: "body",
+    },
+    { messageId: "WyJJTkJPWCIsIjEiLDFd", replyAll: false, body: "Danke!" },
+    null,
+    onDecide,
+  );
+
+  const card = screen.getByRole("region", { name: "Freigabe nötig" });
+  within(card).getByText(/nunio kann die Originalmail gerade nicht lesen/);
+  expect(
+    within(card)
+      .getByRole("button", { name: "Senden" })
+      .hasAttribute("disabled"),
+  ).toBe(true);
+  await userEvent.click(within(card).getByRole("button", { name: "Ablehnen" }));
+  expect(onDecide).toHaveBeenCalledWith("deny");
+});
+
+test("a card for any other Integration has no lock line", () => {
+  ask({ title: "Woche 3" });
+
+  expect(
+    screen.queryByText("Vor dem Senden einer Mail fragt nunio immer."),
+  ).toBeNull();
 });

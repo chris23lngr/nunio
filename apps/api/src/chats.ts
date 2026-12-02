@@ -236,6 +236,23 @@ const Part = z
             .describe(
               "The Integrations, by name, whose content the Chat read before this write, which made it ask though the tool is Immer erlaubt; null for a Connection Disconnected before it was asked; empty when that didn't cause the ask.",
             ),
+          mail: z
+            .object({
+              to: z.array(z.string()),
+              cc: z.array(z.string()),
+              subject: z.string(),
+              body: z
+                .string()
+                .nullable()
+                .describe(
+                  "A forward's whole text, the note above the original; null for a reply, whose body is its argument.",
+                ),
+              attachments: z.array(z.string()),
+            })
+            .nullable()
+            .describe(
+              "For an Email reply or forward awaiting the student: what it will send beyond its arguments, derived from the original as when it is sent (recipients, subject, a forward's whole text and attachments). Null otherwise, or when the original can't be read now: then it can't be sent from the card.",
+            ),
         })
         .nullable()
         .describe(
@@ -420,6 +437,19 @@ async function withActions(
                 : null;
             const opened =
               intent?.kind === "integration.call" ? intent.arguments : null;
+            // A reply's recipients and subject come from the original, so the card shows them as they will be sent.
+            const mail =
+              intent?.kind === "integration.call" &&
+              part.integration.key === "email"
+                ? await c
+                    .get("connections")
+                    .mailPreview(
+                      p,
+                      intent.connectionId,
+                      intent.toolName,
+                      intent.arguments,
+                    )
+                : null;
             return {
               ...shown,
               // As the catalog has the tool now: one reclassified since the card was asked offers no grant.
@@ -441,6 +471,7 @@ async function withActions(
                       record?.approval?.taintedBy?.map(
                         (tainting) => tainting.integration?.name ?? null,
                       ) ?? [],
+                    mail,
                   }
                 : null,
             };

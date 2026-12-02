@@ -13672,7 +13672,7 @@ describe("the Connection's page", () => {
     expect(await grants()).toEqual([]);
   });
 
-  it("refuses Immer erlaubt for notes.share, email.send, email.submit, read, blocked and unclassified tools", async () => {
+  it("refuses Immer erlaubt for notes.share, Email's sends, email.submit, read, blocked and unclassified tools", async () => {
     const cookie = await signUp("connection-never-grantable");
     await connectTestnotizen(cookie);
     await connectEmail(cookie);
@@ -13683,6 +13683,7 @@ describe("the Connection's page", () => {
       ["testnotizen", "notes.delete_all"],
       ["email", "email.send"],
       ["email", "email.reply"],
+      ["email", "email.forward"],
       ["email", "email.submit"],
     ])
       for (const mode of ["always_allowed", "ask"]) {
@@ -17140,6 +17141,134 @@ describe("a Chat reading mail (#292)", () => {
     expect(row.contentKey).not.toBeNull();
     expect(row.partsKey).not.toBeNull();
   });
+  describe("sending mail (#299)", () => {
+    type MailCard = {
+      type: "tool-integrationCall";
+      approvalId: string;
+      tool: { name: string; grantable: boolean };
+      action: {
+        id: string;
+        fingerprint: string;
+        status: string;
+        arguments: Record<string, unknown>;
+        mail: unknown;
+      };
+    };
+    const cardOf = (body: { parts: { type: string }[] }) =>
+      body.parts.find(
+        (part) => part.type === "tool-integrationCall",
+      ) as MailCard;
+
+    /** Decides on an answer's cards as the web does; the stream's chunks. */
+    async function decide(
+      headers: Record<string, string>,
+      chatId: string,
+      decisions: unknown[],
+    ) {
+      return app.request(
+        `${apiOrigin}/api/me/chats/${chatId}/messages/stream`,
+        { method: "POST", headers, body: JSON.stringify({ decisions }) },
+      );
+    }
+
+    it("asks a send with every argument, never grantable, and sends it once after approval, a copy in Sent", async () => {
+      const { headers, chatId, account } = await mailChat("lea-send");
+      await mail.createFolder(account, "Sent");
+      const lenz = await mail.createAccount("lenz-send@uni.test", password);
+      const send = {
+        to: [lenz.address],
+        subject: "Sprechstunde",
+        body: "Hallo Herr Lenz,\nkann ich morgen vorbeikommen?\nLea",
+      };
+      steps.push(calls("email__email_send", send));
+
+      const asked = await askInChat(headers, chatId, "Schreib Prof. Lenz.");
+
+      expect(asked.status).toBe(200);
+      expect(offeredTools.at(-1)).toEqual(
+        expect.arrayContaining([
+          "email__email_send",
+          "email__email_reply",
+          "email__email_forward",
+        ]),
+      );
+      expect(offeredTools.at(-1)).not.toContain("email__email_submit");
+      const card = cardOf(asked.body);
+      expect(card).toMatchObject({
+        tool: { name: "email.send", grantable: false },
+        action: { status: "awaiting_approval", arguments: send, mail: null },
+      });
+      // Nothing goes out before the student's click, and never on a Grant.
+      expect(await mail.messages(lenz, "INBOX")).toEqual([]);
+      const granted = await decide(headers, chatId, [
+        {
+          approvalId: card.approvalId,
+          decision: "approve",
+          fingerprint: card.action.fingerprint,
+          grant: true,
+        },
+      ]);
+      expect(granted.status).toBe(422);
+      expect(await granted.json()).toEqual({ error: "not_grantable" });
+      reply = "Die Mail ist raus.";
+
+      await sseChunks(
+        await decide(headers, chatId, [
+          {
+            approvalId: card.approvalId,
+            decision: "approve",
+            fingerprint: card.action.fingerprint,
+          },
+        ]),
+      );
+
+      const action = await admin.action.findUniqueOrThrow({
+        where: { id: card.action.id },
+      });
+      expect(action.status).toBe("done");
+      const { messageId } = action.effect as { messageId: string };
+      const delivered = await mail.messages(lenz, "INBOX");
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]!.envelope.messageId).toBe(messageId);
+      expect(delivered[0]!.envelope.from?.[0]?.address).toBe(account.address);
+      const [copy, ...more] = await mail.messages(account, "Sent");
+      expect(more).toEqual([]);
+      expect(copy!.envelope.messageId).toBe(messageId);
+      expect(
+        await admin.grant.count({ where: { toolName: "email.send" } }),
+      ).toBe(0);
+    });
+
+    it("shows a reply's recipients and subject as it will send them", async () => {
+      const { headers, chatId, account } = await mailChat("lea-reply-card");
+      await mail.seed(account, "INBOX", {
+        from: "Prof. Lenz <lenz@uni.test>",
+        to: account.address,
+        cc: "tutor@uni.test",
+        subject: "Sprechstunde",
+        text: "Die Sprechstunde ist verschoben.",
+      });
+      steps.push(calls("email__email_search", {}), (prompt) => {
+        const [hits] = toolResults(prompt);
+        return calls("email__email_reply", {
+          messageId: unfenced(hits!)[0]!.id,
+          replyAll: true,
+          body: "Danke!",
+        });
+      });
+
+      const asked = await askInChat(headers, chatId, "Antworte allen.");
+
+      expect(cardOf(asked.body).action.mail).toEqual({
+        to: ["lenz@uni.test"],
+        cc: ["tutor@uni.test"],
+        subject: "Re: Sprechstunde",
+        body: null,
+        attachments: [],
+      });
+    });
+  });
+
   describe("then writing to another Connection (taint, #297)", () => {
     beforeAll(async () => {
       // Offers Testnotizen beside Email; its writes here are only ever asked, so its server is never reached.

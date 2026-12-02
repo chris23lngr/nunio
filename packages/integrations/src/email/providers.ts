@@ -127,6 +127,12 @@ const fakeMailProvider: MailProvider = {
   filesOwnSentCopy: false,
 };
 
+/** Whether the SMTP host files a copy of what is sent in Sent itself (Exchange Online, Gmail): a per-host list. */
+export const filesOwnSentCopy = (smtpHost: string) =>
+  mailProviders.some(
+    (p) => p.filesOwnSentCopy && p.smtp.host === smtpHost.toLowerCase(),
+  );
+
 /** The provider for an address's domain, or null for the manual form. */
 export function mailProviderFor(
   address: string,
