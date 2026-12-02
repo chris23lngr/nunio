@@ -1,6 +1,7 @@
 /**
- * An in-process SMTP server that fails the way GreenMail can't. It offers STARTTLS under the fakes' shared CA and
- * accepts any login, so a client configured for a real server reaches the fault.
+ * An in-process SMTP server that fails the way GreenMail can't. It offers STARTTLS under the fakes' shared CA, or
+ * implicit TLS as the fakes' own ports speak it, and accepts any login, so a client configured for a real server
+ * reaches the fault.
  */
 import type { Socket } from "node:net";
 import { createServer } from "node:net";
@@ -16,7 +17,9 @@ export type SmtpFault =
   /** Takes the whole message and closes the connection without answering. */
   | "drop-after-data"
   /** Nothing listens on the port. */
-  | "refuse-connection";
+  | "refuse-connection"
+  /** `535` to the login. */
+  | "refuse-login";
 
 export interface SmtpFaultServer extends Endpoint {
   /** PEM of the CA behind STARTTLS; clients pass it as `tls.ca`. */
@@ -26,6 +29,7 @@ export interface SmtpFaultServer extends Endpoint {
 
 export async function startSmtpFaultServer(
   fault: SmtpFault,
+  { implicitTls = false }: { implicitTls?: boolean } = {},
 ): Promise<SmtpFaultServer> {
   const { ca, key, cert } = testCertificate();
   const host = "127.0.0.1";
@@ -36,8 +40,16 @@ export async function startSmtpFaultServer(
   const server = new SMTPServer({
     key,
     cert,
+    secure: implicitTls,
     logger: false,
-    onAuth: (_auth, _session, callback) => callback(null, { user: "fake" }),
+    onAuth: (_auth, _session, callback) =>
+      fault === "refuse-login"
+        ? callback(
+            Object.assign(new Error("Authentication failed"), {
+              responseCode: 535,
+            }),
+          )
+        : callback(null, { user: "fake" }),
     onMailFrom: (_address, _session, callback) => {
       if (fault !== "reject-before-data") return callback();
       callback(
@@ -52,6 +64,8 @@ export async function startSmtpFaultServer(
       });
     },
   });
+  // A client that gives up mid-handshake is no fault of the test's.
+  server.on("error", () => {});
   server.server.on("connection", (socket: Socket) => {
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));

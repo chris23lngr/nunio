@@ -51,9 +51,9 @@ const MAX_LISTED = 10;
 const LOGOUT_MS = 2_000;
 
 /** A failure that is nunio's own answer to the model, never retried. */
-class Refused extends Error {}
+export class Refused extends Error {}
 
-const messageNotFound = () =>
+export const messageNotFound = () =>
   new Refused(
     "message_not_found: no message with this id in the folders the student lets nunio read. Use an id email.search returned.",
   );
@@ -65,7 +65,7 @@ function encodeId(folder: string, uidValidity: bigint, uid: number) {
   ).toString("base64url");
 }
 
-function decodeId(id: unknown) {
+export function decodeId(id: unknown) {
   try {
     const decoded: unknown = JSON.parse(
       Buffer.from(String(id), "base64url").toString("utf8"),
@@ -96,7 +96,7 @@ const addresses = (list: MessageAddressObject[] | undefined) =>
  * Whether a part is an attachment: marked as one, named (a file name, or a name on a part that isn't text), or an
  * attached mail.
  */
-const isAttachment = (node: MessageStructureObject) =>
+export const isAttachment = (node: MessageStructureObject) =>
   node.disposition?.toLowerCase() === "attachment" ||
   Boolean(node.dispositionParameters?.filename) ||
   node.type === "message/rfc822" ||
@@ -105,14 +105,14 @@ const isAttachment = (node: MessageStructureObject) =>
     !node.type.startsWith("multipart/"));
 
 /** A message's parts, depth first: an attachment is one part, never opened, so an attached mail shows as one file. */
-function leaves(node: MessageStructureObject): MessageStructureObject[] {
+export function leaves(node: MessageStructureObject): MessageStructureObject[] {
   return node.childNodes?.length && !isAttachment(node)
     ? node.childNodes.flatMap(leaves)
     : [node];
 }
 
 /** The part a message's text comes from: its text/plain part, else its HTML; null if it has neither. */
-function textPart(structure: MessageStructureObject | undefined) {
+export function textPart(structure: MessageStructureObject | undefined) {
   if (!structure) return null;
   const inline = leaves(structure).filter((node) => !isAttachment(node));
   const node =
@@ -129,7 +129,7 @@ function textPart(structure: MessageStructureObject | undefined) {
 }
 
 /** A text part's raw bytes as text, by the encoding and charset its structure names; an unknown charset reads as UTF-8. */
-function decodePart(
+export function decodePart(
   raw: Buffer,
   { encoding, charset }: { encoding?: string; charset?: string },
 ) {
@@ -155,7 +155,7 @@ function decodePart(
 }
 
 /** A message's attachments: name, type and the size of their decoded content. */
-function attachmentsOf(structure: MessageStructureObject | undefined) {
+export function attachmentsOf(structure: MessageStructureObject | undefined) {
   if (!structure) return [];
   return leaves(structure)
     .filter(isAttachment)
@@ -180,7 +180,7 @@ function attachmentsOf(structure: MessageStructureObject | undefined) {
  * HTML as text, with link URLs inline as plain text and quoted history kept; null if it can't be converted. It runs
  * on the event loop, so its depth and breadth are bounded: past 64 levels the rest of a branch is left out.
  */
-function htmlToText(html: string): string | null {
+export function htmlToText(html: string): string | null {
   try {
     return convert(html, {
       wordwrap: false,
@@ -251,14 +251,14 @@ const commandRefused = (error: unknown) => {
  * The server refused the login of `mailbox`, which no retry fixes. imapflow marks it `authenticationFailed`; it is
  * also a tagged NO, so it must be told apart before a refused command is.
  */
-class LoginRefused extends Error {
+export class LoginRefused extends Error {
   constructor(readonly mailbox: ReadableMailbox) {
     super("The mailbox refused the login");
     this.name = "LoginRefused";
   }
 }
 
-const loginRefused = (error: unknown) =>
+export const loginRefused = (error: unknown) =>
   (error as { authenticationFailed?: boolean } | null)?.authenticationFailed ===
   true;
 

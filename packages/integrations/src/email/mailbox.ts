@@ -109,7 +109,7 @@ export async function listMailboxFolders(
 }
 
 /** The certificate is checked against the host name; an IP literal host has no SNI name. */
-const servername = (host: string) => (isIP(host) ? undefined : host);
+export const servername = (host: string) => (isIP(host) ? undefined : host);
 
 /**
  * Logs in to IMAP and lists the folders, then authenticates to SMTP without sending anything, at endpoints

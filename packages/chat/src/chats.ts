@@ -486,9 +486,8 @@ export function createChats({
     const tools = selected.flatMap(
       ({ connection: { id, folders, integration } }) =>
         integration.tools
-          .filter(
-            (tool) => integration.kind !== "email" || tool.class === "read",
-          )
+          // Email's Chat-only email.submit comes with handing in by email, offered only where it can hand in.
+          .filter((tool) => integration.kind !== "email" || !tool.chatOnly)
           .map((tool) => {
             const definition = tool.definition as ReadableTool["definition"];
             return {

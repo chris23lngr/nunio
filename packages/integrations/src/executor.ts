@@ -12,7 +12,14 @@ import type { Executor, ExecutorResult } from "@nunio/delegation";
 import { principal } from "@nunio/delegation";
 import type { ConnectionCredentialKeys } from "@nunio/keys";
 import type { McpAccess, McpServer } from "./access.js";
-import { connectionAccess, NeedsReconnection, Unavailable } from "./access.js";
+import {
+  connectionAccess,
+  connectionKind,
+  NeedsReconnection,
+  Unavailable,
+} from "./access.js";
+import { emailConnection } from "./email/connection.js";
+import { writeEmail } from "./email/writes.js";
 import { publicFetch } from "./public-fetch.js";
 import { connect, SignInRefused } from "./reads.js";
 import type { ToolResult } from "./shape.js";
@@ -326,11 +333,31 @@ export function createIntegrationExecutor({
         throw new Error(
           `The integration executor can't perform ${intent.kind}`,
         );
+      const p = principal.fromSession({ studentId });
+      try {
+        if ((await connectionKind(db, p, intent.connectionId)) === "email") {
+          const email = emailConnection(
+            { db, credentials: credentials() },
+            p,
+            intent.connectionId,
+          );
+          return await writeEmail(
+            email.mailbox,
+            intent.toolName,
+            intent.arguments,
+            { fakes, signal, refused: email.refused },
+          );
+        }
+      } catch (error) {
+        // Only before anything was sent: writeEmail answers every failure once it sends.
+        logUnexpected(error);
+        return notSent();
+      }
       let access: McpAccess;
       try {
         access = connectionAccess(
           { db, credentials: credentials(), fakes },
-          principal.fromSession({ studentId }),
+          p,
           intent.connectionId,
         );
       } catch (error) {

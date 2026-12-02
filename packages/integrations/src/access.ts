@@ -215,6 +215,21 @@ export async function setConnected(
   return "connected";
 }
 
+/** The kind of a student's Connection's Integration, `mcp` or `email`; null when it isn't the student's. */
+export async function connectionKind(
+  db: PrismaClient,
+  p: Principal,
+  connectionId: string,
+): Promise<string | null> {
+  const row = await withOwner(db, p, (tx) =>
+    tx.connection.findFirst({
+      where: { id: connectionId },
+      select: { integration: { select: { kind: true } } },
+    }),
+  );
+  return row?.integration.kind ?? null;
+}
+
 /** The sealed credentials each server handed out came from, so a refusal names the credentials it refused. */
 const sealedOf = new WeakMap<McpServer, string>();
 
