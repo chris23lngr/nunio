@@ -3148,12 +3148,13 @@ describe("an Agent's Run reading through its Connections (#300)", () => {
 
     await run(s);
 
-    // notes.read is off, and writes come with Agent writes (#301).
+    // notes.read is off; write tools are offered once on (#301), Email's with their own ticket (#299).
     expect(toolNames).toEqual([
       [
         ...reads,
         "createStudyBlocks",
         "email__email_search",
+        "testnotizen__notes_create_page",
         "testnotizen__notes_search",
       ].sort(),
     ]);
@@ -3866,7 +3867,7 @@ describe("an Agent's Run reading through its Connections (#300)", () => {
     });
 
     it("asks a granted write once the Run read another Connection, through a record that lists it, for the rest of the Run", async () => {
-      const { s, connectionId } = await writingAgent({
+      const { s } = await writingAgent({
         held: [{ id: "createBriefing", mode: null }],
       });
       const mail = await connect(s.studentId, "email");
@@ -3934,7 +3935,6 @@ describe("an Agent's Run reading through its Connections (#300)", () => {
           (step) => step.n === 4,
         )!.connectionsRead,
       ).toEqual([mail]);
-      expect(connectionId).not.toBe(mail);
     });
 
     it("stops the Run with unconfirmed when a write gets no answer, acting on nothing after it", async () => {

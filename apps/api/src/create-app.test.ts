@@ -8006,6 +8006,8 @@ describe("an Agent's form", () => {
             to: asks,
             task: null,
           },
+          // A Plan Action's card; an Integration write's has `write` instead (#301).
+          write: null,
           fingerprint: a.asking.fingerprint,
           expiresAt: a.asking.expiresAt.toISOString(),
           agent: { id: a.agentId, name: "Klausur Statistik" },
@@ -14855,9 +14857,16 @@ describe("a Chat reading through its Connections (#291)", () => {
       });
     });
 
-    it("lists a Run's Integration Approval among the student's Approvals and the Run's, and keeps a Chat's on its card", async () => {
+    it("lists a Run's Integration Approval in the Run's Freigaben, never among Home's, and keeps a Chat's on its card", async () => {
       const run = await askedForApproval("lea-run-write");
       const connectionId = await connectTestnotizen(run.cookie);
+      // The gate performs a Run's write only for a tool its Agent had on as the Run started (#301).
+      await admin.run.update({
+        where: { id: run.runId },
+        data: {
+          connectionTools: [{ connectionId, tools: ["notes.create_page"] }],
+        },
+      });
       const { definitionHash } = await admin.integrationTool.findUniqueOrThrow({
         where: {
           integrationKey_name: {
@@ -14886,7 +14895,8 @@ describe("a Chat reading through its Connections (#291)", () => {
       const ids = (approvals: unknown) =>
         (approvals as { actionId: string }[]).map((a) => a.actionId);
 
-      expect(ids(await listed(run.cookie, "/api/me/approvals"))).toContain(
+      // Home lists Plan Actions only: a Run's write is decided on its card in Freigaben (#301).
+      expect(ids(await listed(run.cookie, "/api/me/approvals"))).not.toContain(
         fromRun.actionId,
       );
       const detail = (await listed(
