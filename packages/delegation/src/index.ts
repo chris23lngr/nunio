@@ -11,6 +11,7 @@ export {
   createAgents,
   isAgentTool,
   type PausedBy,
+  type RunConnectionTools,
   type Schedules,
 } from "./agents.js";
 export {

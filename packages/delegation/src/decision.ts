@@ -233,24 +233,30 @@ function decideIntegration(s: Snapshot<"integration.call">): Decision {
   const approved = answered(s);
   if (approved || s.approval) return approved ?? { outcome: "await_approval" };
   // Every call of a Run counts, whatever becomes of it, so a Run cannot probe the gate in a loop.
-  if (use && (use.calls >= runCaps.calls || use.stepCalls >= runCaps.stepCalls))
-    return refuse("run_cap");
-  const asked = (decision: Decision): Decision => {
-    if (use && use.approvals >= runCaps.approvals) return refuse("run_cap");
-    if (use && use.openApprovals >= maxOpenApprovals)
-      return refuse("open_approvals_cap");
-    return decision;
-  };
+  if (pastCalls(use)) return refuse("run_cap");
   const grant = s.connectionGrant;
   if (!grant || !isGrantableTool(tool))
-    return asked({ outcome: "await_approval" });
+    return askWithin(use, { outcome: "await_approval" });
   const taintedBy = (s.connectionsRead ?? []).filter(
     (id) => id !== s.intent.args.connectionId,
   );
-  if (taintedBy.length) return asked({ outcome: "await_approval", taintedBy });
+  if (taintedBy.length)
+    return askWithin(use, { outcome: "await_approval", taintedBy });
   if ((s.grantedWrites ?? maxGrantedWrites) < maxGrantedWrites)
     return { outcome: "dispatch", authority: { grantId: grant.id } };
   return s.inRun ? refuse("run_cap") : { outcome: "await_approval" };
+}
+
+/** Whether a new call of a Run is past its Action calls, in the Run or in its step: every call counts (ADR-0026). */
+const pastCalls = (use: RunUse | null) =>
+  !!use && (use.calls >= runCaps.calls || use.stepCalls >= runCaps.stepCalls);
+
+/** What a new call of a Run that would ask gets: refused once the Run asked its share or its Agent has too many open. */
+function askWithin(use: RunUse | null, decision: Decision): Decision {
+  if (use && use.approvals >= runCaps.approvals) return refuse("run_cap");
+  if (use && use.openApprovals >= maxOpenApprovals)
+    return refuse("open_approvals_cap");
+  return decision;
 }
 
 const dayMs = 24 * 60 * 60_000;
@@ -279,14 +285,10 @@ function decideForAgent<K extends Kind>(
   const use = s.runUse;
   if (use?.ended) return refuse("run_ended");
   // Every call counts, whatever becomes of it, so a Run cannot probe the gate in a loop.
-  if (use && (use.calls >= runCaps.calls || use.stepCalls >= runCaps.stepCalls))
-    return refuse("run_cap");
+  if (pastCalls(use)) return refuse("run_cap");
   const decision = decideByMode(s, agent);
-  if (decision.outcome !== "await_approval" || !use) return decision;
-  if (use.approvals >= runCaps.approvals) return refuse("run_cap");
-  if (use.openApprovals >= maxOpenApprovals)
-    return refuse("open_approvals_cap");
-  return decision;
+  if (decision.outcome !== "await_approval") return decision;
+  return askWithin(use, decision);
 }
 
 /**

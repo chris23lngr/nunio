@@ -723,6 +723,9 @@ export function resultOf(
   } | null,
 ): string {
   if ("invalid" in call) return `Refused, nothing was asked: ${call.invalid}`;
+  // What it would write was gone with a Source or Connection it drew on before the gate could be asked.
+  if (!action && "write" in call)
+    return "Refused, nothing was asked: what it would write is gone with something it drew on.";
   if (!action) throw new Error(`Call ${call.toolCallId} was never performed`);
   // A Run's new write is performed only on its Connection's Grant; the student decides any other after the Run.
   const write =

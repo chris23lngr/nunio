@@ -10,6 +10,10 @@ export type RunApproval = ActivityRunDetail["approvals"][number];
 export type PlanApproval = Omit<RunApproval, "action" | "write"> & {
   action: NonNullable<RunApproval["action"]>;
 };
+/** A Run's Approval of a write through a Connection, as its card shows it in Freigaben. */
+export type IntegrationWriteApproval = Omit<RunApproval, "action" | "write"> & {
+  write: NonNullable<RunApproval["write"]>;
+};
 /** A Run's Integration write nunio could not confirm, which the student resolves in Freigaben. */
 export type RunUnconfirmedWrite = ActivityRunDetail["unconfirmed"][number];
 

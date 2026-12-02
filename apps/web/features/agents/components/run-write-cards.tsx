@@ -12,7 +12,7 @@ import {
 } from "@/features/chat/components/unconfirmed-write-card";
 import { startedAt } from "../activity-wording";
 import type {
-  RunApproval,
+  IntegrationWriteApproval,
   RunUnconfirmedWrite,
 } from "../api/activity-mutations";
 
@@ -69,7 +69,7 @@ export function RunIntegrationApprovalCard({
   busy,
   onDecide,
 }: {
-  approval: RunApproval & { write: NonNullable<RunApproval["write"]> };
+  approval: IntegrationWriteApproval;
   busy: boolean;
   onDecide: (decision: "approve" | "grant" | "deny") => void;
 }) {

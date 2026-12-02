@@ -865,7 +865,7 @@ describe("decideAction for an Integration Action", () => {
         refuse("no_capability"),
       ],
       [
-        "refuses a tool off for the Agent before a Chat-only one would be",
+        "refuses a Chat-only tool as unavailable before checking whether the Agent has it on",
         { ...run(), toolOn: false, ...withTool({ chatOnly: true }) },
         refuse("tool_unavailable"),
       ],

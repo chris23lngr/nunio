@@ -8,6 +8,7 @@ import type {
   Delegation,
   ModelCatalog,
   Principal,
+  RunConnectionTools,
   Transaction,
 } from "@nunio/delegation";
 import {
@@ -124,14 +125,11 @@ export type RunEnd =
   | { status: "stopped"; reason: string }
   | { status: "failed"; reason?: string };
 
-/** The Connection tools an Agent had on as its Run started, by Connection. */
-type ConnectionTools = { connectionId: string; tools: string[] }[];
-
 /**
  * The Connections a Run started with a tool on that now Need reconnection, through an offered Integration: the step
  * leaves their tools out and names them (#261).
  */
-async function unavailableOf(tx: Transaction, snapshot: ConnectionTools) {
+async function unavailableOf(tx: Transaction, snapshot: RunConnectionTools) {
   return tx.connection.findMany({
     where: {
       id: {
@@ -156,7 +154,7 @@ async function unavailableOf(tx: Transaction, snapshot: ConnectionTools) {
  */
 async function connectionToolsOf(
   tx: Transaction,
-  snapshot: ConnectionTools,
+  snapshot: RunConnectionTools,
 ): Promise<{ readable: ReadableTool[]; writable: RunWritableTool[] }> {
   const connections = await tx.connection.findMany({
     where: {
@@ -617,7 +615,8 @@ export function createAgentRuns({
           select: { detail: true },
         });
         const readsMade = readsIn(readEvents);
-        const snapshot = (run.connectionTools as ConnectionTools | null) ?? [];
+        const snapshot =
+          (run.connectionTools as RunConnectionTools | null) ?? [];
         const { readable, writable } = await connectionToolsOf(tx, snapshot);
         const unavailable = await unavailableOf(tx, snapshot);
         // Connections an earlier step's event already flagged: the Verlauf names each once per Run.
@@ -1152,7 +1151,8 @@ export function createAgentRuns({
               ),
             ),
           );
-          const named = {
+          // An Integration write names no work and no time.
+          const writeFields = {
             kind: "integration.call",
             workId: null,
             start: null,
@@ -1162,7 +1162,7 @@ export function createAgentRuns({
             await record(i, {
               capability: call.toolName,
               actionId: null,
-              ...named,
+              ...writeFields,
               outcome: "refused",
               refusal: "not_owner",
               brokenPreferences: [],
@@ -1181,7 +1181,7 @@ export function createAgentRuns({
           await record(i, {
             capability: call.toolName,
             actionId: outcome.actionId,
-            ...named,
+            ...writeFields,
             outcome: outcome.status,
             refusal: outcome.status === "refused" ? outcome.reason : null,
             brokenPreferences: [],

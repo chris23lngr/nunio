@@ -105,6 +105,7 @@ function RunDetail({
   );
   const resolve = useMutation(resolveRunWrite(apiOrigin, agentId, queryClient));
   const run = query.data;
+  const error = decide.error ?? resolve.error;
   if (!run)
     return query.error ? (
       <p role="alert" className="pl-8 text-sm text-destructive-600">
@@ -150,10 +151,7 @@ function RunDetail({
           </p>
         )}
       </section>
-      {(run.approvals.length > 0 ||
-        run.unconfirmed.length > 0 ||
-        decide.error ||
-        resolve.error) && (
+      {(run.approvals.length > 0 || run.unconfirmed.length > 0 || error) && (
         <section aria-labelledby={`${runId}-freigaben`}>
           <h2
             id={`${runId}-freigaben`}
@@ -161,9 +159,9 @@ function RunDetail({
           >
             Freigaben
           </h2>
-          {(decide.error ?? resolve.error) && (
+          {error && (
             <p role="alert" className="mt-3 text-sm text-warning-700">
-              {(decide.error ?? resolve.error)!.message}
+              {error.message}
             </p>
           )}
           <div className="mt-3 flex flex-col gap-4">

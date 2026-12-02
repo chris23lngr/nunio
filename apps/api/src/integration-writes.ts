@@ -98,7 +98,7 @@ export const UnconfirmedWrite = IntegrationWrite.extend({
 }).openapi("UnconfirmedWrite");
 
 /**
- * The Integration writes among `records` nunio could not confirm, as their cards show them, with their arguments
+ * The Integration writes among the Unconfirmed `records`, as their cards show them, with their arguments
  * opened from the gate's record, so they stay to resolve once a Disconnect has shredded what made them.
  */
 export async function unconfirmedWritesOf(
@@ -107,9 +107,7 @@ export async function unconfirmedWritesOf(
   records: readonly ActionRecord[],
 ) {
   const delegation = c.get("delegation");
-  const writes = records.filter(
-    (a) => a.kind === "integration.call" && a.status === "unconfirmed",
-  );
+  const writes = records.filter((a) => a.kind === "integration.call");
   const named = await namedWrites(c, writes);
   return Promise.all(
     writes.flatMap((record) => {

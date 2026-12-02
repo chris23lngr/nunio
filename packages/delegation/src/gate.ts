@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PrismaClient } from "@nunio/db";
+import type { RunConnectionTools } from "./agents.js";
 import type { CapabilityId } from "./capabilities.js";
 import { capabilities } from "./capabilities.js";
 import type {
@@ -1035,11 +1036,7 @@ export function createGate({
       const toolOn =
         run !== null &&
         parsed.kind === "integration.call" &&
-        (
-          (run.connectionTools as
-            | { connectionId: string; tools: string[] }[]
-            | null) ?? []
-        ).some(
+        ((run.connectionTools as RunConnectionTools | null) ?? []).some(
           (c) =>
             c.connectionId === parsed.connectionId &&
             c.tools.includes(parsed.toolName),

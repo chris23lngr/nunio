@@ -596,6 +596,11 @@ export function createActivity({
       // An Integration write's entries are named with their own ticket (#302); until then the Verlauf leaves them out.
       const integrationWrite = (kind: string | null) =>
         kind === "integration.call";
+      const events = run.events.filter(
+        (event) =>
+          event.type !== "action" ||
+          !integrationWrite((event.detail as ActionEvent).kind),
+      );
       const decided = read.approvals
         .filter(({ action }) => !integrationWrite(action.kind))
         .flatMap(
@@ -674,106 +679,100 @@ export function createActivity({
           at: run.startedAt,
           trigger: run.trigger as ActivityRun["trigger"],
         },
-        ...run.events
-          .filter(
-            (event) =>
-              event.type !== "action" ||
-              !integrationWrite((event.detail as ActionEvent).kind),
-          )
-          .map((event): VerlaufEntry => {
-            if (event.type === "read") {
-              const read = event.detail as ReadEvent;
-              return {
-                type: "read",
-                at: event.at,
-                step: read.step,
-                plan: read.plan,
-                approvals: read.approvals ?? false,
-                inbox: read.inbox ?? false,
-                courses: titled(read.courseIds, courses),
-                sources: titled(read.sourceIds, sources),
-              };
-            }
-            if (event.type === "integration_read") {
-              const reads = event.detail as IntegrationReadEvent;
-              const integration = read.integrations.find(
-                (i) => i.key === reads.integrationKey,
-              );
-              return {
-                type: "integration_read",
-                at: event.at,
-                step: reads.step,
-                integration: {
-                  key: reads.integrationKey,
-                  name: integration?.name ?? reads.integrationKey,
-                },
-                tools: reads.tools.map((tool) => ({
-                  ...tool,
-                  label:
-                    integration?.tools.find((t) => t.name === tool.name)
-                      ?.label ?? tool.name,
-                })),
-                needsReconnection: reads.needsReconnection ?? false,
-              };
-            }
-            if (event.type === "artifact") {
-              const call = event.detail as ArtifactEvent;
-              return {
-                type: "artifact",
-                at: event.at,
-                step: call.step,
-                capability: call.capability,
-                kind: call.kind,
-                topics: titled(call.topicIds, topics),
-                outcome: call.outcome,
-                refusal: call.refusal,
-              };
-            }
-            if (event.type === "notice") {
-              const call = event.detail as NoticeEvent;
-              return {
-                type: "notice",
-                at: event.at,
-                step: call.step,
-                capability: call.capability,
-                outcome: call.outcome,
-                refusal: call.refusal,
-              };
-            }
-            if (event.type === "briefing") {
-              const call = event.detail as BriefingEvent;
-              return {
-                type: "briefing",
-                at: event.at,
-                step: call.step,
-                capability: call.capability,
-                outcome: call.outcome,
-                refusal: call.refusal,
-              };
-            }
-            const call = event.detail as ActionEvent;
+        ...events.map((event): VerlaufEntry => {
+          if (event.type === "read") {
+            const read = event.detail as ReadEvent;
             return {
-              type: "action",
+              type: "read",
+              at: event.at,
+              step: read.step,
+              plan: read.plan,
+              approvals: read.approvals ?? false,
+              inbox: read.inbox ?? false,
+              courses: titled(read.courseIds, courses),
+              sources: titled(read.sourceIds, sources),
+            };
+          }
+          if (event.type === "integration_read") {
+            const reads = event.detail as IntegrationReadEvent;
+            const integration = read.integrations.find(
+              (i) => i.key === reads.integrationKey,
+            );
+            return {
+              type: "integration_read",
+              at: event.at,
+              step: reads.step,
+              integration: {
+                key: reads.integrationKey,
+                name: integration?.name ?? reads.integrationKey,
+              },
+              tools: reads.tools.map((tool) => ({
+                ...tool,
+                label:
+                  integration?.tools.find((t) => t.name === tool.name)?.label ??
+                  tool.name,
+              })),
+              needsReconnection: reads.needsReconnection ?? false,
+            };
+          }
+          if (event.type === "artifact") {
+            const call = event.detail as ArtifactEvent;
+            return {
+              type: "artifact",
               at: event.at,
               step: call.step,
               capability: call.capability,
-              action:
-                call.actionId && call.kind
-                  ? {
-                      kind: call.kind,
-                      work:
-                        call.kind === "task.create"
-                          ? newTaskOf(call.actionId)
-                          : workOf(call.workId),
-                      start: call.start ? new Date(call.start) : null,
-                      end: call.end ? new Date(call.end) : null,
-                    }
-                  : null,
+              kind: call.kind,
+              topics: titled(call.topicIds, topics),
               outcome: call.outcome,
               refusal: call.refusal,
-              brokenPreferences: call.brokenPreferences,
             };
-          }),
+          }
+          if (event.type === "notice") {
+            const call = event.detail as NoticeEvent;
+            return {
+              type: "notice",
+              at: event.at,
+              step: call.step,
+              capability: call.capability,
+              outcome: call.outcome,
+              refusal: call.refusal,
+            };
+          }
+          if (event.type === "briefing") {
+            const call = event.detail as BriefingEvent;
+            return {
+              type: "briefing",
+              at: event.at,
+              step: call.step,
+              capability: call.capability,
+              outcome: call.outcome,
+              refusal: call.refusal,
+            };
+          }
+          const call = event.detail as ActionEvent;
+          return {
+            type: "action",
+            at: event.at,
+            step: call.step,
+            capability: call.capability,
+            action:
+              call.actionId && call.kind
+                ? {
+                    kind: call.kind,
+                    work:
+                      call.kind === "task.create"
+                        ? newTaskOf(call.actionId)
+                        : workOf(call.workId),
+                    start: call.start ? new Date(call.start) : null,
+                    end: call.end ? new Date(call.end) : null,
+                  }
+                : null,
+            outcome: call.outcome,
+            refusal: call.refusal,
+            brokenPreferences: call.brokenPreferences,
+          };
+        }),
         ...decided.filter((entry) => !afterEnd(entry)),
         ...(ended
           ? [

@@ -421,22 +421,6 @@ export function registerApprovalRoutes(routes: OpenAPIHono<AppBindings>) {
       const { actionId } = c.req.valid("param");
       const decision = c.req.valid("json");
       const grant = decision.decision === "approve" && decision.grant;
-      // Only a write nunio lets be Immer erlaubt can be granted from its card; nothing is decided otherwise.
-      if (grant) {
-        const [asked] = await c
-          .get("delegation")
-          .history(p, { ids: [actionId] });
-        if (!asked) return c.json({ error: "gone" }, 404);
-        if (
-          asked.kind !== "integration.call" ||
-          !(await toolGrantable(
-            c,
-            p,
-            asked.args as { integrationKey: string; toolName: string },
-          ))
-        )
-          return c.json({ error: "not_grantable" }, 422);
-      }
       let record: ActionRecord;
       try {
         record = await c.get("delegation").decide(
@@ -453,7 +437,7 @@ export function registerApprovalRoutes(routes: OpenAPIHono<AppBindings>) {
       } catch (error) {
         if (error instanceof UnknownActionError)
           return c.json({ error: "gone" }, 404);
-        // The tool was reclassified or re-reviewed since the card was shown: nothing was decided.
+        // Only a write nunio lets be Immer erlaubt, under the pin its card was asked under: nothing was decided.
         if (error instanceof NotGrantableError)
           return c.json({ error: "not_grantable" }, 422);
         // The card was not the open request: another fingerprint, or already answered or expired.
