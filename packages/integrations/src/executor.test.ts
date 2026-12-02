@@ -68,6 +68,60 @@ describe("an Integration write", () => {
     expect(fake.calls.at(-1)?.arguments).toEqual(page);
   });
 
+  it("never calls a tool the server's listing drifted from its pin, so nothing is sent", async () => {
+    const before = callsTo("notes.create_page");
+    const access = {
+      ...fixedAccess(async () => ({
+        mcpUrl: fake.mcpUrl,
+        transport: "http",
+        accessToken,
+      })),
+      // As when the listing shows the tool changed since review.
+      offered: async () => new Set(["notes.search"]),
+    };
+
+    const result = await callMcpWrite(access, "notes.create_page", page, {
+      fakes: true,
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    expect(result).toEqual({
+      status: "rejected",
+      detail: "tool_unavailable",
+      result:
+        "nunio doesn't offer this tool now. Nothing was sent; answer without it.",
+    });
+    expect(callsTo("notes.create_page")).toBe(before);
+  });
+
+  it("logs only the name of an unexpected failure, never its message, which may quote the server", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const access = {
+      ...fixedAccess(async () => ({
+        mcpUrl: fake.mcpUrl,
+        transport: "http",
+        accessToken,
+      })),
+      offered: async () => {
+        throw new RangeError("the server said: Lea's secret page");
+      },
+    };
+
+    try {
+      const result = await callMcpWrite(access, "notes.create_page", page, {
+        fakes: true,
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      expect(result).toMatchObject({ status: "rejected", detail: "not_sent" });
+      const lines = logged.mock.calls.map((args) => String(args[0]));
+      expect(lines.some((line) => line.includes("RangeError"))).toBe(true);
+      expect(lines.join("\n")).not.toContain("secret");
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
   it.each<[string, McpFault, string]>([
     [
       "a tool error",
@@ -313,6 +367,23 @@ describe("a write that gets no answer", () => {
                 protocolVersion: "2025-11-25",
                 capabilities: { tools: {} },
                 serverInfo: { name: "scripted", version: "1.0.0" },
+              },
+            }),
+          );
+      if (message.method === "tools/list")
+        return void res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: message.id,
+              result: {
+                tools: [
+                  {
+                    name: "notes.create_page",
+                    inputSchema: { type: "object" },
+                  },
+                ],
               },
             }),
           );

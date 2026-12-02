@@ -495,16 +495,16 @@ async function subjectOf(
     });
     if (!connection || connection.integrationKey !== intent.integrationKey)
       return null;
-    // No tool of an Integration nunio no longer offers is available, as reading it isn't.
+    // No tool of an Integration nunio no longer offers is available, as reading it isn't; nor one withheld since a
+    // listing drifted from its pin or dropped it (#295).
     const tool =
       connection.integration.status !== "offered"
         ? null
-        : await tx.integrationTool.findUnique({
+        : await tx.integrationTool.findFirst({
             where: {
-              integrationKey_name: {
-                integrationKey: connection.integrationKey,
-                name: intent.toolName,
-              },
+              integrationKey: connection.integrationKey,
+              name: intent.toolName,
+              withheldAt: null,
             },
           });
     return {
@@ -796,7 +796,7 @@ export function createGate({
 
   /**
    * The Connection and tool an Approval with "künftig immer erlauben" grants: only an Integration Action's, on the
-   * student's Connection, for a tool nunio offers now as a plain write.
+   * student's Connection, for a tool nunio offers now as a plain write, not withheld (#295).
    */
   async function grantOf(tx: Transaction, action: Row) {
     if (action.kind !== "integration.call")
@@ -807,11 +807,15 @@ export function createGate({
       where: { id: connectionId },
       include: { integration: { select: { status: true } } },
     });
-    const tool =
-      connection?.integration.status === "offered" &&
-      (await tx.integrationTool.findUnique({
-        where: { integrationKey_name: { integrationKey, name: toolName } },
-      }));
+    // Shared-locked, so a listing withholding it meanwhile waits for this Grant, or this sees it withheld (#295).
+    const [tool] =
+      connection?.integration.status === "offered"
+        ? await tx.$queryRaw<
+            { class: string; chatOnly: boolean; definitionHash: string }[]
+          >`SELECT "class", "chatOnly", "definitionHash" FROM "integration_tool"
+            WHERE "integrationKey" = ${integrationKey} AND "name" = ${toolName} AND "withheldAt" IS NULL
+            FOR SHARE`
+        : [];
     // The student grants the definition the card was asked under, never one re-reviewed since.
     if (
       !tool ||

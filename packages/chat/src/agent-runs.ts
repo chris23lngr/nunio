@@ -175,6 +175,7 @@ async function connectionToolsOf(
             where: {
               class: { in: ["read", "write", "write_always_asked"] },
               chatOnly: false,
+              withheldAt: null,
             },
             orderBy: { name: "asc" },
           },
