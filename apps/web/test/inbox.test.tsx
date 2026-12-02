@@ -275,6 +275,7 @@ test("an Intervention about a Chat's Integration write names it and leads to tha
         headlineArgument: "title",
       },
       chatId: "chat-7",
+      run: null,
     },
   });
   api.route("GET", "/api/me/inbox", () =>
@@ -308,6 +309,51 @@ test("an Intervention about a Chat's Integration write names it and leads to tha
       .getAttribute("href"),
   ).toBe("/chat?id=chat-7");
   expect(open.textContent).not.toContain("undefined");
+});
+
+test("an Intervention about a Run's Unconfirmed Integration write leads to that Run's Freigaben to resolve it", async () => {
+  api.route("GET", "/api/me/inbox", () =>
+    Response.json({
+      interventions: [
+        {
+          ...expired,
+          id: "5c1e0a4e-0000-4000-8000-000000000006",
+          kind: "unconfirmed",
+          title: "Seite anlegen",
+          course: null,
+          action: null,
+          write: {
+            integration: {
+              key: "testnotizen",
+              name: "Testnotizen",
+              logo: "/integrations/testnotizen.svg",
+            },
+            tool: {
+              name: "notes.create_page",
+              label: "Seite anlegen",
+              headlineArgument: "title",
+            },
+            chatId: null,
+            run: { id: "run-7", agentId: "agent-3" },
+          },
+        },
+      ],
+      notices: [],
+      briefings: [],
+    }),
+  );
+  renderInbox();
+
+  const open = await openPanel();
+  const unconfirmed = within(open).getByRole("article", {
+    name: "nunio konnte nicht bestätigen: „Seite anlegen“ in Testnotizen",
+  });
+  within(unconfirmed).getByText("Prüfe in Testnotizen, ob das passiert ist.");
+  expect(
+    within(unconfirmed)
+      .getByRole("link", { name: "Im Lauf klären" })
+      .getAttribute("href"),
+  ).toBe("/agents/agent-3?run=run-7");
 });
 
 test("an Agent Run's Intervention names its Agent and how many Approvals wait, and opens that Run's Approvals", async () => {

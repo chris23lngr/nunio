@@ -164,11 +164,13 @@ test("a student starts an Agent from a Template, runs it and finds its Approval 
                 obligation: "Übungsblatt 4",
               },
             },
+            write: null,
             fingerprint: "fp-task",
             expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
             agent: { id: agentId, name: template.name },
           },
         ],
+    unconfirmed: [],
   });
   /** The stub API: each route as method and path, answered with JSON. */
   const routes: Record<string, (route: Route) => unknown> = {

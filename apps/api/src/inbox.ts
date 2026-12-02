@@ -69,6 +69,12 @@ const Intervention = z
         .describe(
           "The Chat that made it, where it is resolved; null for a Run's.",
         ),
+      run: z
+        .object({ id: z.string(), agentId: z.string() })
+        .nullable()
+        .describe(
+          "The Agent's Run that made it, whose Freigaben resolve it; null for a Chat's.",
+        ),
     })
       .nullable()
       .describe(
@@ -294,12 +300,19 @@ export function registerInboxRoutes(routes: OpenAPIHono<AppBindings>) {
           ? describeAction(plan, a.kind, a.args)
           : null;
       };
-      /** An Integration write as nunio names it, with the Chat whose composer resolves it. */
+      /** An Integration write as nunio names it, with the Chat whose composer or the Run whose Freigaben resolve it. */
       const writeAbout = (actionId: string) => {
         const a = actions.find((x) => x.id === actionId);
         const write = a && named.get(a.id);
         return write
-          ? { ...write, chatId: a.runId ? null : a.key.split(":")[0]! }
+          ? {
+              ...write,
+              chatId: a.runId ? null : a.key.split(":")[0]!,
+              run:
+                a.runId && a.agentId
+                  ? { id: a.runId, agentId: a.agentId }
+                  : null,
+            }
           : null;
       };
       const now = new Date();

@@ -8006,6 +8006,8 @@ describe("an Agent's form", () => {
             to: asks,
             task: null,
           },
+          // A Plan Action's card; an Integration write's has `write` instead (#301).
+          write: null,
           fingerprint: a.asking.fingerprint,
           expiresAt: a.asking.expiresAt.toISOString(),
           agent: { id: a.agentId, name: "Klausur Statistik" },
@@ -14855,9 +14857,16 @@ describe("a Chat reading through its Connections (#291)", () => {
       });
     });
 
-    it("lists a Run's Integration Approval among the student's Approvals and the Run's, and keeps a Chat's on its card", async () => {
+    it("lists a Run's Integration Approval in the Run's Freigaben, never among Home's, and keeps a Chat's on its card", async () => {
       const run = await askedForApproval("lea-run-write");
       const connectionId = await connectTestnotizen(run.cookie);
+      // The gate performs a Run's write only for a tool its Agent had on as the Run started (#301).
+      await admin.run.update({
+        where: { id: run.runId },
+        data: {
+          connectionTools: [{ connectionId, tools: ["notes.create_page"] }],
+        },
+      });
       const { definitionHash } = await admin.integrationTool.findUniqueOrThrow({
         where: {
           integrationKey_name: {
@@ -14886,7 +14895,8 @@ describe("a Chat reading through its Connections (#291)", () => {
       const ids = (approvals: unknown) =>
         (approvals as { actionId: string }[]).map((a) => a.actionId);
 
-      expect(ids(await listed(run.cookie, "/api/me/approvals"))).toContain(
+      // Home lists Plan Actions only: a Run's write is decided on its card in Freigaben (#301).
+      expect(ids(await listed(run.cookie, "/api/me/approvals"))).not.toContain(
         fromRun.actionId,
       );
       const detail = (await listed(
@@ -16079,6 +16089,333 @@ describe("a Chat reading through its Connections (#291)", () => {
       });
     });
   });
+
+  describe("a Run's Integration writes in Freigaben (#301)", () => {
+    const page = { title: "Woche 1", content: "Eigenwerte." };
+    const testnotizen = {
+      key: "testnotizen",
+      name: "Testnotizen",
+      logo: expect.any(String),
+    };
+
+    /** Sets a write tool's mode on the Connection's page, as the student does. */
+    async function setMode(
+      headers: Record<string, string>,
+      toolName: string,
+      mode: "ask" | "always_allowed",
+    ) {
+      const response = await app.request(
+        `${apiOrigin}/api/me/connections/testnotizen/tools/${toolName}`,
+        { method: "PUT", headers, body: JSON.stringify({ mode }) },
+      );
+      expect(response.status).toBe(200);
+    }
+
+    /** The tool's mode as the Connection's page shows it. */
+    async function modeOf(headers: Record<string, string>, toolName: string) {
+      const shown = (await (
+        await app.request(`${apiOrigin}/api/me/connections/testnotizen`, {
+          headers,
+        })
+      ).json()) as { tools: { name: string; mode: string | null }[] };
+      return shown.tools.find((tool) => tool.name === toolName)?.mode;
+    }
+
+    /**
+     * A student with Testnotizen connected and an Agent with both its writes on, whose Run under way called `toolName`
+     * after reading `read` (other Connections), as its step's Actions do; then the Run ended.
+     */
+    async function writtenByRun(
+      name: string,
+      {
+        toolName = "notes.create_page",
+        mode,
+        readMail = false,
+      }: {
+        toolName?: string;
+        mode?: "ask" | "always_allowed";
+        readMail?: boolean;
+      } = {},
+    ) {
+      const { cookie, headers, courseId } = await withCourse(name);
+      const id = await studentId(cookie);
+      const connectionId = await connectTestnotizen(cookie);
+      if (mode) await setMode(headers, "notes.create_page", mode);
+      const tools = ["notes.create_page", "notes.share"];
+      const created = await app.request(`${apiOrigin}/api/me/agents`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "Notizen-Agent",
+          description: "",
+          emoji: "🤖",
+          instructions: "Lege meine Wochennotizen an.",
+          courseIds: [courseId],
+          capabilities: [],
+          budgetMicroUsd: 1_000_000,
+          trigger: { rhythm: "daily", minute: 360 },
+          modelKey: "sonnet-5.5-reasoning-high",
+          connections: [{ integrationKey: "testnotizen", tools }],
+        }),
+      });
+      expect(created.status).toBe(201);
+      const { id: agentId } = (await created.json()) as { id: string };
+      const mail = randomUUID();
+      if (readMail)
+        await admin.connection.create({
+          data: {
+            id: mail,
+            studentId: id,
+            integrationKey: "email",
+            accountLabel: "lea@uni.test",
+            keyVersion: "test",
+            keyCiphertext: "wrapped",
+          },
+        });
+      const runId = randomUUID();
+      await admin.run.create({
+        data: {
+          id: runId,
+          studentId: id,
+          agentId,
+          workflowId: `agentRun/${runId}`,
+          status: "running",
+          trigger: "schedule",
+          startedAt: new Date(),
+          connectionTools: [{ connectionId, tools }],
+        },
+      });
+      const { definitionHash } = await admin.integrationTool.findUniqueOrThrow({
+        where: {
+          integrationKey_name: {
+            integrationKey: "testnotizen",
+            name: toolName,
+          },
+        },
+      });
+      const outcome = await delegation.perform(principal.fromRun(runId), {
+        key: `${runId}:1:1`,
+        intent: {
+          kind: "integration.call",
+          integrationKey: "testnotizen",
+          connectionId,
+          toolName,
+          pinHash: definitionHash,
+          arguments: page,
+        },
+        connectionsRead: readMail ? [mail] : [],
+      });
+      await admin.run.update({
+        where: { id: runId },
+        data: { status: "done", endedAt: new Date() },
+      });
+      const decide = (body: object) =>
+        app.request(`${apiOrigin}/api/me/approvals/${outcome.actionId}`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+        });
+      const shown = async () =>
+        (await (
+          await app.request(
+            `${apiOrigin}/api/me/agents/${agentId}/runs/${runId}`,
+            {
+              headers,
+            },
+          )
+        ).json()) as {
+          approvals: Record<string, unknown>[];
+          unconfirmed: Record<string, unknown>[];
+        };
+      return {
+        cookie,
+        headers,
+        agentId,
+        runId,
+        connectionId,
+        outcome,
+        decide,
+        shown,
+      };
+    }
+
+    it("shows the Run's write in Freigaben with every argument, then performs it once as the Run's on the student's Approval", async () => {
+      const before = callsTo("notes.create_page");
+      const r = await writtenByRun("lea-run-write-approve");
+      expect(r.outcome.status).toBe("awaiting_approval");
+      expect(callsTo("notes.create_page")).toBe(before);
+
+      const { approvals } = await r.shown();
+      expect(approvals).toEqual([
+        {
+          actionId: r.outcome.actionId,
+          action: null,
+          write: {
+            integration: testnotizen,
+            tool: {
+              name: "notes.create_page",
+              label: "Seite anlegen",
+              headlineArgument: "title",
+              grantable: true,
+            },
+            arguments: page,
+            taintedBy: [],
+          },
+          fingerprint: expect.any(String),
+          expiresAt: expect.any(String),
+          agent: { id: r.agentId, name: "Notizen-Agent" },
+        },
+      ]);
+      // Home's list holds Plan Actions only; a Run's write is decided in its Freigaben.
+      const home = await app.request(`${apiOrigin}/api/me/approvals`, {
+        headers: r.headers,
+      });
+      expect(await home.json()).toEqual([]);
+
+      const decided = await r.decide({
+        decision: "approve",
+        fingerprint: approvals[0]!.fingerprint,
+      });
+
+      expect(decided.status).toBe(200);
+      expect(callsTo("notes.create_page") - before).toBe(1);
+      expect(fake.calls.at(-1)).toMatchObject({
+        tool: "notes.create_page",
+        arguments: page,
+      });
+      const action = await admin.action.findUniqueOrThrow({
+        where: { id: r.outcome.actionId },
+      });
+      expect(action).toMatchObject({
+        status: "done",
+        approvalId: expect.any(String),
+        grantId: null,
+      });
+      expect(await modeOf(r.headers, "notes.create_page")).toBe("ask");
+      expect((await r.shown()).approvals).toEqual([]);
+    });
+
+    it("with künftig immer erlauben, approves it and sets the tool to Immer erlaubt in one step", async () => {
+      const before = callsTo("notes.create_page");
+      const r = await writtenByRun("lea-run-write-grant");
+      const [card] = (await r.shown()).approvals;
+
+      const decided = await r.decide({
+        decision: "approve",
+        fingerprint: card!.fingerprint,
+        grant: true,
+      });
+
+      expect(decided.status).toBe(200);
+      expect(callsTo("notes.create_page") - before).toBe(1);
+      expect(await modeOf(r.headers, "notes.create_page")).toBe(
+        "always_allowed",
+      );
+      expect(
+        await admin.action.findUniqueOrThrow({
+          where: { id: r.outcome.actionId },
+          select: { status: true },
+        }),
+      ).toEqual({ status: "done" });
+    });
+
+    it("refuses künftig immer erlauben for a write that always asks, deciding nothing", async () => {
+      const before = callsTo("notes.share");
+      const r = await writtenByRun("lea-run-write-share", {
+        toolName: "notes.share",
+      });
+      const [card] = (await r.shown()).approvals;
+      expect(card!.write).toMatchObject({
+        tool: { name: "notes.share", grantable: false },
+      });
+
+      const decided = await r.decide({
+        decision: "approve",
+        fingerprint: card!.fingerprint,
+        grant: true,
+      });
+
+      expect(decided.status).toBe(422);
+      expect(await decided.json()).toEqual({ error: "not_grantable" });
+      expect(callsTo("notes.share")).toBe(before);
+      expect(
+        await admin.action.findUniqueOrThrow({
+          where: { id: r.outcome.actionId },
+          include: { approval: true },
+        }),
+      ).toMatchObject({
+        status: "awaiting_approval",
+        approval: { decision: null },
+      });
+      expect(await modeOf(r.headers, "notes.share")).toBe("always_asks");
+    });
+
+    it("asks a Run's write under Immer erlaubt once the Run read another Connection, naming it on the card", async () => {
+      const before = callsTo("notes.create_page");
+      const r = await writtenByRun("lea-run-write-tainted", {
+        mode: "always_allowed",
+        readMail: true,
+      });
+
+      expect(r.outcome.status).toBe("awaiting_approval");
+      expect(callsTo("notes.create_page")).toBe(before);
+      expect((await r.shown()).approvals).toMatchObject([
+        { write: { taintedBy: ["E-Mail"], tool: { grantable: true } } },
+      ]);
+    });
+
+    it("lists the Run's Unconfirmed write to resolve, and the Inbox leads to the Run", async () => {
+      fake.script("notes.create_page", { kind: "drop" });
+      const r = await writtenByRun("lea-run-write-unconfirmed", {
+        mode: "always_allowed",
+      });
+      expect(r.outcome.status).toBe("unconfirmed");
+
+      expect((await r.shown()).unconfirmed).toEqual([
+        {
+          actionId: r.outcome.actionId,
+          integration: testnotizen,
+          tool: {
+            name: "notes.create_page",
+            label: "Seite anlegen",
+            headlineArgument: "title",
+          },
+          arguments: page,
+        },
+      ]);
+      const interventionId = randomUUID();
+      await admin.intervention.create({
+        data: {
+          id: interventionId,
+          studentId: await studentId(r.cookie),
+          kind: "unconfirmed",
+          dedupeKey: `unconfirmed:${r.outcome.actionId}`,
+          actionId: r.outcome.actionId,
+        },
+      });
+      const inbox = (await (
+        await app.request(`${apiOrigin}/api/me/inbox`, { headers: r.headers })
+      ).json()) as { interventions: { id: string; write: unknown }[] };
+      expect(
+        inbox.interventions.find((i) => i.id === interventionId)?.write,
+      ).toMatchObject({
+        chatId: null,
+        run: { id: r.runId, agentId: r.agentId },
+      });
+
+      const resolved = await app.request(
+        `${apiOrigin}/api/me/actions/${r.outcome.actionId}/resolve`,
+        {
+          method: "POST",
+          headers: r.headers,
+          body: JSON.stringify({ resolution: "did_not_happen" }),
+        },
+      );
+      expect(resolved.status).toBe(200);
+      expect((await r.shown()).unconfirmed).toEqual([]);
+    });
+  });
+
   describe("withholding tools the service changed or dropped (#295)", () => {
     const createPage = testnotizenTools.find(
       (tool) => tool.name === "notes.create_page",

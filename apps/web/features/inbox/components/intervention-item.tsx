@@ -62,8 +62,8 @@ const kinds: Record<
 };
 
 /**
- * An Integration write is checked in its service and resolved in the Chat that made it (ADR-0028); a Run's is
- * resolved in its Activity, which has no link here yet.
+ * An Integration write is checked in its service and resolved where it was made (ADR-0028): in its Chat, or in its
+ * Run's Freigaben in the Agent's Activity.
  */
 function writeShown(
   kind: Intervention["kind"],
@@ -79,7 +79,12 @@ function writeShown(
           label: unconfirmed ? "Im Chat klären" : "Im Chat ansehen",
           href: chatHref(write.chatId),
         }
-      : undefined,
+      : write.run
+        ? {
+            label: unconfirmed ? "Im Lauf klären" : "Im Lauf ansehen",
+            href: `/agents/${write.run.agentId}?run=${write.run.id}`,
+          }
+        : undefined,
   };
 }
 

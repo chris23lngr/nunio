@@ -103,6 +103,9 @@ export type AgentForm = {
 /** The tools of one of the student's Connections that an Agent may use, by the Integration's key and tool names. */
 export type AgentConnectionTools = { integrationKey: string; tools: string[] };
 
+/** The Connection tools an Agent had on as its Run started, by Connection: the Run's snapshot. */
+export type RunConnectionTools = { connectionId: string; tools: string[] }[];
+
 /** The classes of tool an Agent may have on: a read or a write, never a blocked one. */
 const agentToolClasses = ["read", "write", "write_always_asked"];
 

@@ -642,6 +642,7 @@ describe("decideAction for an Integration Action", () => {
   };
   const inRun = (state: "active" | "paused" | "ended") => ({
     inRun: true,
+    toolOn: true,
     agent: {
       id: "agent-1",
       state,
@@ -814,10 +815,123 @@ describe("decideAction for an Integration Action", () => {
         { ...granted, ...withTool({ definitionHash: "pin-2" }) },
         refuse("tool_unavailable"),
       ],
+    ])("%s", (_, changes, expected) => {
+      expect(decideAction({ ...call, ...changes })).toEqual(expected);
+    });
+  });
+
+  describe("in an Agent's Run", () => {
+    const fresh = {
+      calls: 0,
+      stepCalls: 0,
+      approvals: 0,
+      openApprovals: 0,
+      ended: false,
+    };
+    /** A new call of a Run whose Agent has the tool on, with what the Run used so far. */
+    const run = (use: Partial<typeof fresh> = {}): Partial<Snapshot> => ({
+      ...inRun("active"),
+      runUse: { ...fresh, ...use },
+      grantedWrites: 0,
+    });
+    const granted = { connectionGrant: { id: "grant-1" } };
+    const onGrant = { outcome: "dispatch", authority: { grantId: "grant-1" } };
+
+    it.each<[string, Partial<Snapshot>, object]>([
+      ["asks for a write no Grant covers", run(), ask],
       [
-        "asks in an Agent's Run, whose Grants come with its own ticket",
-        { ...granted, ...inRun("active") },
+        "acts at once on the Connection's Grant",
+        { ...run(), ...granted },
+        onGrant,
+      ],
+      [
+        "acts on the Run's third granted write",
+        { ...run(), ...granted, grantedWrites: 2 },
+        onGrant,
+      ],
+      [
+        "refuses a fourth granted write with run_cap",
+        { ...run(), ...granted, grantedWrites: 3 },
+        refuse("run_cap"),
+      ],
+      [
+        "asks for a write that is always asked, whatever its Grant",
+        { ...run(), ...granted, ...withTool({ class: "write_always_asked" }) },
         ask,
+      ],
+      [
+        "refuses a tool the Agent doesn't have on in the Run's snapshot, even when granted",
+        { ...run(), ...granted, toolOn: false },
+        refuse("no_capability"),
+      ],
+      [
+        "refuses a Chat-only tool as unavailable before checking whether the Agent has it on",
+        { ...run(), toolOn: false, ...withTool({ chatOnly: true }) },
+        refuse("tool_unavailable"),
+      ],
+      [
+        "refuses a 21st Action call with run_cap, granted or not",
+        { ...run({ calls: 20 }), ...granted },
+        refuse("run_cap"),
+      ],
+      [
+        "refuses a sixth call in one step with run_cap",
+        run({ stepCalls: 5 }),
+        refuse("run_cap"),
+      ],
+      [
+        "refuses asking a sixth Approval in the Run with run_cap",
+        run({ approvals: 5 }),
+        refuse("run_cap"),
+      ],
+      [
+        "refuses asking past five open Approvals of the Agent",
+        run({ openApprovals: 5 }),
+        refuse("open_approvals_cap"),
+      ],
+      [
+        "still acts on a Grant once the Run asked its share of Approvals",
+        { ...run({ approvals: 5, openApprovals: 5 }), ...granted },
+        onGrant,
+      ],
+      [
+        "asks instead of acting on the Grant once the Run read another Connection",
+        { ...run(), ...granted, connectionsRead: ["connection-mail"] },
+        { outcome: "await_approval", taintedBy: ["connection-mail"] },
+      ],
+      [
+        "acts on the Grant when the Run read only its own Connection",
+        { ...run(), ...granted, connectionsRead: ["connection-1"] },
+        onGrant,
+      ],
+      [
+        "asks a tainted write before its granted writes are spent",
+        {
+          ...run(),
+          ...granted,
+          grantedWrites: 3,
+          connectionsRead: ["connection-mail"],
+        },
+        { outcome: "await_approval", taintedBy: ["connection-mail"] },
+      ],
+      [
+        "refuses asking a tainted write once the Run asked its share of Approvals",
+        {
+          ...run({ approvals: 5 }),
+          ...granted,
+          connectionsRead: ["connection-mail"],
+        },
+        refuse("run_cap"),
+      ],
+      [
+        "acts on an Approval the student gave later, the Run's caps counted when it asked",
+        { ...inRun("active"), ...granted, approval: approved },
+        { outcome: "dispatch", authority: { approvalId: "approval-1" } },
+      ],
+      [
+        "refuses an approved write of a tool the Agent doesn't have on",
+        { ...inRun("active"), toolOn: false, approval: approved },
+        refuse("no_capability"),
       ],
     ])("%s", (_, changes, expected) => {
       expect(decideAction({ ...call, ...changes })).toEqual(expected);

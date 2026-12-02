@@ -14,7 +14,11 @@ import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 import type { Context } from "hono";
 import type { AppBindings } from "./app.js";
 import { ActionShown, describeAction, performApproved } from "./approvals.js";
-import { IntegrationWrite, namedWrites } from "./integration-writes.js";
+import {
+  toolGrantable,
+  UnconfirmedWrite,
+  unconfirmedWritesOf,
+} from "./integration-writes.js";
 import { GoneReason } from "./outcomes.js";
 
 const Provenance = z.discriminatedUnion("kind", [
@@ -462,17 +466,6 @@ async function withActions(
   );
 }
 
-/** An Integration write of the Chat nunio could not confirm, as its card at the composer shows it (ADR-0028). */
-const UnconfirmedWrite = IntegrationWrite.extend({
-  actionId: z.string(),
-  arguments: z
-    .record(z.string(), z.unknown())
-    .nullable()
-    .describe(
-      "Every argument it was sent with, to show as plain text; null once its Connection is Disconnected, which shreds them.",
-    ),
-}).openapi("UnconfirmedWrite");
-
 /**
  * The Chat's Integration writes nunio could not confirm, oldest first, asked or granted alike. They are read from the
  * gate, not from the answers, so they stay to resolve once a Disconnect has shredded the answer that made them.
@@ -482,31 +475,15 @@ async function unconfirmedWrites(
   p: Principal,
   chatId: string,
 ) {
-  const delegation = c.get("delegation");
   const records = (
-    await delegation.history(p, {
+    await c.get("delegation").history(p, {
       status: "unconfirmed",
       keyPrefix: `${chatId}:`,
     })
   )
-    .filter((a) => a.kind === "integration.call" && !a.runId)
+    .filter((a) => !a.runId)
     .reverse();
-  const named = await namedWrites(c, records);
-  return Promise.all(
-    records.flatMap((record) => {
-      const shown = named.get(record.id);
-      return shown
-        ? [
-            delegation.intentOf(p, record).then((intent) => ({
-              actionId: record.id,
-              ...shown,
-              arguments:
-                intent?.kind === "integration.call" ? intent.arguments : null,
-            })),
-          ]
-        : [];
-    }),
-  );
+  return unconfirmedWritesOf(c, p, records);
 }
 
 /**
@@ -611,24 +588,20 @@ const Decision = z.discriminatedUnion("decision", [
 ]);
 type Decision = z.infer<typeof Decision>;
 
-/**
- * Whether a card's write may be Immer erlaubt now: a write tool of the student's Connection that nunio lets be granted.
- * `read` holds each Connection already read, by its Integration's key, so a Chat's cards read each once.
- */
+/** Whether a card's write may be Immer erlaubt now: a write tool of the student's Connection that nunio lets be granted. */
 async function grantable(
   c: Context<AppBindings>,
   p: Principal,
   part: Extract<ChatPart, { approvalId: string }>,
-  read = new Map<string, ReturnType<Connections["read"]>>(),
+  read?: Map<string, ReturnType<Connections["read"]>>,
 ) {
   if (part.type !== "tool-integrationCall") return false;
-  const key = part.integration.key;
-  if (!read.has(key)) read.set(key, c.get("connections").read(p, key));
-  const connection = await read.get(key);
-  const mode = connection?.tools.find(
-    (tool) => tool.name === part.tool.name,
-  )?.mode;
-  return mode === "ask" || mode === "always_allowed";
+  return toolGrantable(
+    c,
+    p,
+    { integrationKey: part.integration.key, toolName: part.tool.name },
+    read,
+  );
 }
 
 /** Applies one decision from a card in the Chat, and says what the model is told of it. */

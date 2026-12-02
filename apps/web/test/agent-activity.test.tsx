@@ -81,6 +81,7 @@ const detail = (
     costMicroUsd?: number;
     verlauf?: unknown[];
     approvals?: unknown[];
+    unconfirmed?: unknown[];
   } = {},
 ) => ({
   ...run,
@@ -93,6 +94,7 @@ const detail = (
     { type: "start", at: run.startedAt, trigger: run.trigger },
   ],
   approvals: more.approvals ?? [],
+  unconfirmed: more.unconfirmed ?? [],
 });
 
 /** A stat card's value. */
@@ -550,6 +552,172 @@ test("Freigaben shows the selected Run's open Approvals as nunio renders them, a
     { decision: "approve", fingerprint: "fp-x-1" },
     { decision: "deny" },
   ]);
+});
+
+const testnotizen = {
+  key: "testnotizen",
+  name: "Testnotizen",
+  logo: "/integrations/testnotizen.svg",
+};
+/** A Run's Integration write asked in its Freigaben, as the API shows it. */
+const writeCard = (
+  actionId: string,
+  more: { grantable?: boolean; taintedBy?: (string | null)[] } = {},
+) => ({
+  actionId,
+  action: null,
+  write: {
+    integration: testnotizen,
+    tool: {
+      name: "notes.create_page",
+      label: "Seite anlegen",
+      headlineArgument: "title",
+      grantable: more.grantable ?? true,
+    },
+    arguments: { content: "Eigenwerte.", title: "Woche 1" },
+    taintedBy: more.taintedBy ?? [],
+  },
+  fingerprint: `fp-${actionId}`,
+  expiresAt: "2099-02-09T08:00:00.000Z",
+  agent: { id: "a-1", name: "Klausurhelfer" },
+});
+
+test("Freigaben shows a Run's Integration write on the Chat's card beside a Plan card, and künftig immer erlauben grants it as it is accepted", async () => {
+  const run = listed("r-1", 60, "done", { openApprovals: 2 });
+  let approvals: unknown[] = [
+    card("x-1", { kind: "studyBlock.create", from: null, to: at.monday }),
+    writeCard("x-2"),
+  ];
+  const decided: unknown[] = [];
+  api.route("GET", "/api/me/agents/a-1/runs", () =>
+    Response.json({ runs: [run], nextCursor: null }),
+  );
+  api.route("GET", "/api/me/agents/a-1/runs/r-1", () =>
+    Response.json(detail(run, { approvals })),
+  );
+  api.route("POST", "/api/me/approvals/x-2", async (request) => {
+    decided.push(await request.json());
+    approvals = approvals.slice(0, 1);
+    return Response.json({ status: "ok" });
+  });
+  renderScreen(<AgentActivity apiOrigin={api.origin} agentId="a-1" />);
+
+  const freigaben = await screen.findByRole("region", { name: "Freigaben" });
+  const cards = within(freigaben).getAllByRole("group");
+  expect(cards).toHaveLength(2);
+  const write = cards[1]!;
+  expect(within(write).getByRole("img", { name: "Testnotizen" })).toBeTruthy();
+  expect(within(write).getByRole("heading").textContent).toBe("Seite anlegen?");
+  expect(write.textContent).toContain("Freigabe nötig");
+  // Every argument as plain text, the headline argument first.
+  expect(
+    within(write)
+      .getAllByRole("term")
+      .map((term) => term.textContent),
+  ).toEqual(["title", "content"]);
+  expect(write.textContent).not.toContain("Normalerweise");
+
+  await userEvent.click(
+    within(write).getByRole("checkbox", {
+      name: /^„Seite anlegen“ künftig immer erlauben\s*gilt für alle Chats und Agents$/,
+    }),
+  );
+  await userEvent.click(
+    within(write).getByRole("button", { name: "Akzeptieren" }),
+  );
+
+  await waitFor(() =>
+    expect(within(freigaben).getAllByRole("group")).toHaveLength(1),
+  );
+  expect(decided).toEqual([
+    { decision: "approve", fingerprint: "fp-x-2", grant: true },
+  ]);
+});
+
+test("an Integration card a Run asked because it read other Integrations says so, offers no grant, and one that always asks never says so", async () => {
+  const run = listed("r-1", 60, "done", { openApprovals: 2 });
+  const decided: unknown[] = [];
+  api.route("GET", "/api/me/agents/a-1/runs", () =>
+    Response.json({ runs: [run], nextCursor: null }),
+  );
+  api.route("GET", "/api/me/agents/a-1/runs/r-1", () =>
+    Response.json(
+      detail(run, {
+        approvals: [
+          writeCard("x-1", { taintedBy: ["E-Mail", null] }),
+          writeCard("x-2", { grantable: false, taintedBy: ["E-Mail"] }),
+        ],
+      }),
+    ),
+  );
+  api.route("POST", "/api/me/approvals/x-1", async (request) => {
+    decided.push(await request.json());
+    return Response.json({ status: "ok" });
+  });
+  renderScreen(<AgentActivity apiOrigin={api.origin} agentId="a-1" />);
+
+  const freigaben = await screen.findByRole("region", { name: "Freigaben" });
+  const [tainted, alwaysAsks] = within(freigaben).getAllByRole("group");
+  expect(tainted!.textContent).toContain(
+    "Normalerweise „Immer erlaubt“. nunio fragt diesmal, weil dieser Lauf vorher Inhalte aus E-Mail und einer getrennten Verbindung gelesen hat.",
+  );
+  expect(within(tainted!).queryByRole("checkbox")).toBeNull();
+  expect(alwaysAsks!.textContent).not.toContain("Normalerweise");
+  expect(within(alwaysAsks!).queryByRole("checkbox")).toBeNull();
+
+  await userEvent.click(
+    within(tainted!).getByRole("button", { name: "Akzeptieren" }),
+  );
+  await waitFor(() => expect(decided).toHaveLength(1));
+  expect(decided).toEqual([{ decision: "approve", fingerprint: "fp-x-1" }]);
+});
+
+test("a Run stopped by an Unconfirmed write asks in Freigaben whether it happened, with every argument", async () => {
+  const run = listed("r-1", 60, "stopped", { stopReason: "unconfirmed" });
+  let unconfirmed: unknown[] = [
+    {
+      actionId: "x-1",
+      integration: testnotizen,
+      tool: {
+        name: "notes.create_page",
+        label: "Seite anlegen",
+        headlineArgument: "title",
+      },
+      arguments: { content: "Eigenwerte.", title: "Woche 1" },
+    },
+  ];
+  const resolved: unknown[] = [];
+  api.route("GET", "/api/me/agents/a-1/runs", () =>
+    Response.json({ runs: [run], nextCursor: null }),
+  );
+  api.route("GET", "/api/me/agents/a-1/runs/r-1", () =>
+    Response.json(detail(run, { unconfirmed })),
+  );
+  api.route("POST", "/api/me/actions/x-1/resolve", async (request) => {
+    resolved.push(await request.json());
+    unconfirmed = [];
+    return Response.json({ status: "ok" });
+  });
+  renderScreen(<AgentActivity apiOrigin={api.origin} agentId="a-1" />);
+
+  const freigaben = await screen.findByRole("region", { name: "Freigaben" });
+  const asked = within(freigaben).getByRole("group");
+  expect(within(asked).getByRole("heading").textContent).toBe(
+    "Ist „Seite anlegen“ in Testnotizen passiert?",
+  );
+  expect(asked.textContent).toContain("Woche 1");
+  expect(asked.textContent).toContain(
+    "Prüfe in Testnotizen, ob das passiert ist.",
+  );
+
+  await userEvent.click(
+    within(asked).getByRole("button", { name: "Ist nicht passiert" }),
+  );
+
+  await waitFor(() =>
+    expect(screen.queryByRole("region", { name: "Freigaben" })).toBeNull(),
+  );
+  expect(resolved).toEqual([{ resolution: "did_not_happen" }]);
 });
 
 test("a Task's Approval toward an Obligation names that Obligation, on the card and in the Verlauf", async () => {

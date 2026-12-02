@@ -2,7 +2,7 @@ import { cn } from "@nunio/ui";
 import { Bot, ChevronRight, FileText, Inbox } from "lucide-react";
 import Link from "next/link";
 import type { ReactNode } from "react";
-import type { RunApproval } from "@/features/agents/api/activity-mutations";
+import type { PlanApproval } from "@/features/agents/api/activity-mutations";
 import { RunApprovalCard } from "@/features/agents/components/run-approval-card";
 import { kinds as artifactKinds } from "@/features/artifacts/artifact-kinds";
 import type { Briefing, Intervention, Notice } from "../api/inbox-queries";
@@ -57,7 +57,7 @@ export function BriefingDocument({
   onOpenNotice: (noticeId: string, options: { onError: () => void }) => void;
   decidingApproval: boolean;
   onDecideApproval: (
-    approval: RunApproval,
+    approval: PlanApproval,
     decision: "approve" | "deny",
   ) => void;
 }) {

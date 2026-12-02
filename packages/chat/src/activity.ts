@@ -593,7 +593,16 @@ export function createActivity({
         };
       };
       const now = clock.now();
+      // An Integration write's entries are named with their own ticket (#302); until then the Verlauf leaves them out.
+      const integrationWrite = (kind: string | null) =>
+        kind === "integration.call";
+      const events = run.events.filter(
+        (event) =>
+          event.type !== "action" ||
+          !integrationWrite((event.detail as ActionEvent).kind),
+      );
       const decided = read.approvals
+        .filter(({ action }) => !integrationWrite(action.kind))
         .flatMap(
           ({ decision, decidedAt, expiresAt, action }): VerlaufEntry[] => {
             const { start, end } = action.args as {
@@ -670,7 +679,7 @@ export function createActivity({
           at: run.startedAt,
           trigger: run.trigger as ActivityRun["trigger"],
         },
-        ...run.events.map((event): VerlaufEntry => {
+        ...events.map((event): VerlaufEntry => {
           if (event.type === "read") {
             const read = event.detail as ReadEvent;
             return {

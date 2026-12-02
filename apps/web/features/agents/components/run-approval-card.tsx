@@ -9,10 +9,10 @@ import {
 import { useId } from "react";
 import { quoted, shortSpan } from "@/features/chat/proposal-wording";
 import { kinds, startedAt } from "../activity-wording";
-import type { RunApproval } from "../api/activity-mutations";
+import type { PlanApproval } from "../api/activity-mutations";
 
 const actionIcons: Record<
-  RunApproval["action"]["kind"],
+  PlanApproval["action"]["kind"],
   typeof ArrowLeftRight
 > = {
   "studyBlock.create": CalendarPlus,
@@ -32,7 +32,7 @@ export function RunApprovalCard({
   busy,
   onDecide,
 }: {
-  approval: RunApproval;
+  approval: PlanApproval;
   busy: boolean;
   onDecide: (decision: "approve" | "deny") => void;
 }) {

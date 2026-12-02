@@ -123,7 +123,12 @@ export function approvalsTool(
           obligationId?: string;
           fixedEventId?: string | null;
           role?: "preparation" | "follow_up" | null;
+          integrationKey?: string;
+          toolName?: string;
         };
+        // A write through a Connection, by the tool's name only: its arguments stay sealed.
+        if (action.kind === "integration.call")
+          return `call ${args.toolName} of ${args.integrationKey}`;
         const times =
           args.start && args.end
             ? span(new Date(args.start), new Date(args.end))

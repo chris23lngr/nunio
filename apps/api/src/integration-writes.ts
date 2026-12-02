@@ -1,5 +1,6 @@
 import { z } from "@hono/zod-openapi";
-import type { ActionRecord } from "@nunio/delegation";
+import type { ActionRecord, Principal } from "@nunio/delegation";
+import type { Connections } from "@nunio/integrations";
 import type { Context } from "hono";
 import type { AppBindings } from "./app.js";
 
@@ -66,4 +67,61 @@ export async function namedWrites(
       });
   }
   return named;
+}
+
+/**
+ * Whether an Integration write's tool may be Immer erlaubt now: a write tool of the student's Connection that nunio
+ * lets be granted. `read` holds each Connection already read, by its Integration's key, so a list reads each once.
+ */
+export async function toolGrantable(
+  c: Context<AppBindings>,
+  p: Principal,
+  { integrationKey, toolName }: { integrationKey: string; toolName: string },
+  read = new Map<string, ReturnType<Connections["read"]>>(),
+) {
+  if (!read.has(integrationKey))
+    read.set(integrationKey, c.get("connections").read(p, integrationKey));
+  const connection = await read.get(integrationKey);
+  const mode = connection?.tools.find((tool) => tool.name === toolName)?.mode;
+  return mode === "ask" || mode === "always_allowed";
+}
+
+/** An Integration write nunio could not confirm, as its card shows it (ADR-0028). */
+export const UnconfirmedWrite = IntegrationWrite.extend({
+  actionId: z.string(),
+  arguments: z
+    .record(z.string(), z.unknown())
+    .nullable()
+    .describe(
+      "Every argument it was sent with, to show as plain text; null once its Connection is Disconnected, which shreds them.",
+    ),
+}).openapi("UnconfirmedWrite");
+
+/**
+ * The Integration writes among the Unconfirmed `records`, as their cards show them, with their arguments
+ * opened from the gate's record, so they stay to resolve once a Disconnect has shredded what made them.
+ */
+export async function unconfirmedWritesOf(
+  c: Context<AppBindings>,
+  p: Principal,
+  records: readonly ActionRecord[],
+) {
+  const delegation = c.get("delegation");
+  const writes = records.filter((a) => a.kind === "integration.call");
+  const named = await namedWrites(c, writes);
+  return Promise.all(
+    writes.flatMap((record) => {
+      const shown = named.get(record.id);
+      return shown
+        ? [
+            delegation.intentOf(p, record).then((intent) => ({
+              actionId: record.id,
+              ...shown,
+              arguments:
+                intent?.kind === "integration.call" ? intent.arguments : null,
+            })),
+          ]
+        : [];
+    }),
+  );
 }
