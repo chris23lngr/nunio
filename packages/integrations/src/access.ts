@@ -10,6 +10,7 @@ import type { Principal, Transaction } from "@nunio/delegation";
 import { withOwner } from "@nunio/delegation";
 import type { ConnectionCredentialKeys } from "@nunio/keys";
 import { raiseForReconnection } from "@nunio/outreach";
+import type { CatalogIntegration } from "./catalog.js";
 import type { ListedTool } from "./drift.js";
 import { checkTools } from "./drift.js";
 import { expiryOf } from "./oauth.js";
@@ -227,14 +228,14 @@ export async function connectionKind(
   db: PrismaClient,
   p: Principal,
   connectionId: string,
-): Promise<string | null> {
+): Promise<CatalogIntegration["kind"] | null> {
   const row = await withOwner(db, p, (tx) =>
     tx.connection.findFirst({
       where: { id: connectionId },
       select: { integration: { select: { kind: true } } },
     }),
   );
-  return row?.integration.kind ?? null;
+  return (row?.integration.kind as CatalogIntegration["kind"]) ?? null;
 }
 
 /** The sealed credentials each server handed out came from, so a refusal names the credentials it refused. */

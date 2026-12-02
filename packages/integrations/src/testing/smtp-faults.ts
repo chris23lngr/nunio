@@ -16,6 +16,8 @@ export type SmtpFault =
   | "no-reply-after-data"
   /** Takes the whole message and closes the connection without answering. */
   | "drop-after-data"
+  /** Takes the whole message and answers `554` instead of `250`. */
+  | "reject-after-data"
   /** Nothing listens on the port. */
   | "refuse-connection"
   /** `535` to the login. */
@@ -56,11 +58,17 @@ export async function startSmtpFaultServer(
         Object.assign(new Error("Mailbox unavailable"), { responseCode: 550 }),
       );
     },
-    onData: (stream, _session) => {
+    onData: (stream, _session, callback) => {
       stream.resume();
       stream.on("end", () => {
         if (fault === "drop-after-data")
           for (const socket of sockets) socket.destroy();
+        if (fault === "reject-after-data")
+          callback(
+            Object.assign(new Error("Message rejected"), {
+              responseCode: 554,
+            }),
+          );
       });
     },
   });

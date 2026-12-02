@@ -82,6 +82,8 @@ export interface MailPreview {
   to: string[];
   cc: string[];
   subject: string;
+  /** A forward's whole text; null for a reply, whose body is its argument. */
+  body: string | null;
   attachments: string[];
 }
 
@@ -248,14 +250,14 @@ const referencesIn = (headers: Buffer | undefined) =>
 
 /**
  * The mail an id names, from a folder the student lets nunio read, opened read-only and fetched with PEEK. An id
- * outside those folders, or made stale by a new `UIDVALIDITY`, is `message_not_found`. Its text and attachments
- * are fetched only when `content` is asked for.
+ * outside those folders, or made stale by a new `UIDVALIDITY`, is `message_not_found`. Its text and its
+ * attachments' content are fetched only when asked for.
  */
 async function originalOf(
   client: ImapFlow,
   folders: string[],
   messageId: unknown,
-  { content }: { content: boolean },
+  fetch: { text: boolean; attachments: boolean },
 ): Promise<OriginalMail> {
   const id = decodeId(messageId);
   if (!id || !readableFolders(folders).includes(id.folder))
@@ -299,22 +301,21 @@ async function originalOf(
       messageId: MESSAGE_ID.test(messageIdHeader) ? messageIdHeader : null,
       references: referencesIn(m.headers),
       attachmentNames: attachmentsOf(m.bodyStructure).map((a) => a.name),
-      ...(content
-        ? await contentOf(client, m.uid, m.bodyStructure)
-        : { text: "", attachments: [] }),
+      ...(await contentOf(client, m.uid, m.bodyStructure, fetch)),
     };
   } finally {
     lock.release();
   }
 }
 
-/** A mail's whole text, as `email.read` shows it, and its attachments' content, unchanged. */
+/** A mail's whole text, as `email.read` shows it, and its attachments' content, unchanged; each if asked for. */
 async function contentOf(
   client: ImapFlow,
   uid: number,
   structure: MessageStructureObject | undefined,
+  fetch: { text: boolean; attachments: boolean },
 ) {
-  const part = textPart(structure);
+  const part = fetch.text ? textPart(structure) : null;
   let text = "";
   if (part) {
     const fetched = await client.fetchOne(
@@ -329,7 +330,10 @@ async function contentOf(
       throw new Refused("Refused: this mail's text can't be forwarded.");
     text = converted;
   }
-  const attached = structure ? leaves(structure).filter(isAttachment) : [];
+  const attached =
+    structure && fetch.attachments
+      ? leaves(structure).filter(isAttachment)
+      : [];
   const names = attachmentsOf(structure).map((a) => a.name);
   // A message that is one attachment has its content as its first part.
   const sections = attached.map((node) => node.part ?? "1");
@@ -393,7 +397,7 @@ async function draftFor(
   mailbox: SendingMailbox,
   toolName: string,
   args: Record<string, unknown>,
-  options: ImapOptions & { content: boolean },
+  options: ImapOptions & { attachments: boolean },
 ): Promise<Draft & { attachmentNames: string[] }> {
   const allowed = argumentsOf[toolName];
   if (!allowed)
@@ -406,7 +410,8 @@ async function draftFor(
       mailbox,
       (client) =>
         originalOf(client, mailbox.folders, args.messageId, {
-          content: options.content,
+          text: toolName === "email.forward",
+          attachments: toolName === "email.forward" && options.attachments,
         }),
       options,
     );
@@ -447,14 +452,17 @@ async function draftFor(
 type Submitted =
   /** `250`: the server took it, perhaps refusing some recipients. */
   | { status: "accepted"; serverMessageId?: string; rejected: string[] }
-  /** Nothing was sent: refused before DATA, refused once it was sent, or no connection; with the server's reply. */
+  /** Nothing was sent: refused before DATA, or no connection; with the server's reply. */
   | { status: "not_sent"; response?: string }
   /** The server refused the stored login. */
   | { status: "login_refused" }
   /** The message went out and no answer came: nobody knows whether it was taken. */
   | { status: "unknown" };
 
-/** What an SMTP error means, given whether the message itself began to go out. */
+/**
+ * What an SMTP error means, given whether the message itself began to go out. Once it did, any answer but `250`,
+ * a refusal included, leaves it Unconfirmed (#299). A permanent refusal of the login is the student's to fix.
+ */
 function submittedOf(error: unknown, started: boolean): Submitted {
   const { code, responseCode, response } = (error ?? {}) as {
     code?: string;
@@ -462,15 +470,12 @@ function submittedOf(error: unknown, started: boolean): Submitted {
     response?: string;
   };
   if (!started)
-    return code === "EAUTH" && responseCode === 535
+    return code === "EAUTH" && responseCode !== undefined && responseCode >= 500
       ? { status: "login_refused" }
       : {
           status: "not_sent",
           ...(code === "EENVELOPE" && response && { response }),
         };
-  // The server answered the message with a refusal: it took no responsibility for it (RFC 5321).
-  if (code === "EMESSAGE" && responseCode && response)
-    return { status: "not_sent", response };
   return { status: "unknown" };
 }
 
@@ -636,7 +641,7 @@ export async function writeEmail(
       fakes,
       lookup,
       signal,
-      content: true,
+      attachments: true,
     });
   } catch (error) {
     if (error instanceof Refused)
@@ -690,8 +695,8 @@ export async function writeEmail(
 
 /**
  * What a reply or forward will send beyond its arguments, for the card that asks the student: its recipients and
- * subject, derived as when it is sent, and a forward's attachments. Null for a send, whose arguments say it all, or
- * when the original can't be read now.
+ * subject, derived as when it is sent, and a forward's full body and attachments. Null for a send, whose arguments
+ * say it all, or when the original can't be read now.
  */
 export async function previewEmail(
   load: () => Promise<SendingMailbox | null>,
@@ -707,12 +712,14 @@ export async function previewEmail(
       fakes,
       lookup,
       signal: AbortSignal.timeout(PREVIEW_TIMEOUT_MS),
-      content: false,
+      attachments: false,
     });
     return {
       to: draft.to,
       cc: draft.cc,
       subject: draft.subject,
+      // A reply's body is its argument; a forward's is the note above the original.
+      body: toolName === "email.forward" ? draft.text : null,
       attachments: draft.attachmentNames,
     };
   } catch {

@@ -241,11 +241,17 @@ const Part = z
               to: z.array(z.string()),
               cc: z.array(z.string()),
               subject: z.string(),
+              body: z
+                .string()
+                .nullable()
+                .describe(
+                  "A forward's whole text, the note above the original; null for a reply, whose body is its argument.",
+                ),
               attachments: z.array(z.string()),
             })
             .nullable()
             .describe(
-              "For an Email reply or forward awaiting the student: what it will send beyond its arguments, derived from the original as when it is sent (recipients, subject, the attachments a forward carries). Null otherwise, or when the original can't be read now.",
+              "For an Email reply or forward awaiting the student: what it will send beyond its arguments, derived from the original as when it is sent (recipients, subject, a forward's whole text and attachments). Null otherwise, or when the original can't be read now: then it can't be sent from the card.",
             ),
         })
         .nullable()

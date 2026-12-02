@@ -131,6 +131,12 @@ describe("sending through SMTP", () => {
     });
   });
 
+  it("is Unconfirmed when the server answers the message with anything but 250", async () => {
+    expect((await send("reject-after-data")).result).toEqual({
+      status: "ambiguous",
+    });
+  });
+
   it("is Unconfirmed when the connection drops after DATA", async () => {
     expect((await send("drop-after-data")).result).toEqual({
       status: "ambiguous",

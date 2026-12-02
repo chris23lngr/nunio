@@ -41,7 +41,6 @@ export {
   mailTls,
   resolvePublicHost,
 } from "./email/servers.js";
-export type { MailPreview } from "./email/writes.js";
 export { createIntegrationExecutor } from "./executor.js";
 export { integrationFakes } from "./fakes.js";
 export { definitionHash, type ToolDefinition } from "./pin.js";

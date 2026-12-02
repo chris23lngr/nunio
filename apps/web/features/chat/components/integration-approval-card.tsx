@@ -61,16 +61,18 @@ export const headlineFirst = (
 
 /**
  * What a reply or forward will send that its arguments don't say, derived from the original: shown first, as the
- * student approves the exact message (#263). Empty lists are left out.
+ * student approves the exact message (#263). What is empty is left out.
  */
-const derived = (
+const derivedMail = (
   mail: NonNullable<IntegrationProposal["action"]>["mail"],
   args: Record<string, unknown>,
 ): [string, unknown][] =>
   mail
     ? Object.entries(mail).filter(
         ([label, value]) =>
-          !(label in args) && !(Array.isArray(value) && value.length === 0),
+          !(label in args) &&
+          value !== null &&
+          !(Array.isArray(value) && value.length === 0),
       )
     : [];
 
@@ -79,7 +81,8 @@ const derived = (
  * and every argument of the exact Action (ADR-0010), the headline argument first, one of a batch. A grantable write
  * offers "künftig immer erlauben", which approves it and sets the tool to Immer erlaubt (#260). One that is Immer
  * erlaubt but asked because the Chat read other Integrations says so instead (taint, #297); a write that always asks
- * never does. Sending mail always asks, says so with a lock, and is approved with "Senden".
+ * never does. Sending mail always asks, says so with a lock, and is approved with "Senden"; a reply or forward
+ * whose original nunio can't read now can't be, as the student couldn't see whom it goes to.
  */
 export function IntegrationApprovalCard({
   proposal,
@@ -98,6 +101,9 @@ export function IntegrationApprovalCard({
 }) {
   const { integration, tool } = proposal;
   const sends = integration.key === "email";
+  const unseen =
+    (tool.name === "email.reply" || tool.name === "email.forward") &&
+    !proposal.action?.mail;
   const args = proposal.action?.arguments ?? {};
   const taintedBy = tool.grantable ? (proposal.action?.taintedBy ?? []) : [];
   // Asked though Immer erlaubt, a tainted write offers no grant.
@@ -132,7 +138,7 @@ export function IntegrationApprovalCard({
           </Button>
           <Button
             size="sm"
-            disabled={busy}
+            disabled={busy || unseen}
             // A tick from before the tool stopped being grantable no longer counts.
             onClick={() =>
               onDecide(always && offersAlways ? "grant" : "approve")
@@ -146,10 +152,16 @@ export function IntegrationApprovalCard({
     >
       <Arguments
         entries={[
-          ...derived(proposal.action?.mail ?? null, args),
+          ...derivedMail(proposal.action?.mail ?? null, args),
           ...headlineFirst(args, tool.headlineArgument),
         ]}
       />
+      {unseen && (
+        <p className="pt-1 text-sm text-base-600">
+          nunio kann die Originalmail gerade nicht lesen, darum fehlen hier
+          Empfänger und Betreff. Öffne den Chat später erneut, um zu senden.
+        </p>
+      )}
       {sends && (
         <p className="flex items-center gap-1.5 pt-1 text-sm text-base-600">
           <Lock aria-hidden className="size-3.5 shrink-0 text-base-500" />

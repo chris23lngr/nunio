@@ -262,6 +262,7 @@ test("a reply shows the recipients and subject it derives from the original firs
       to: ["lenz@uni.test"],
       cc: ["tutor@uni.test"],
       subject: "Re: Sprechstunde",
+      body: null,
       attachments: [],
     },
   );
@@ -286,12 +287,40 @@ test("a forward shows the attachments it carries", () => {
       to: ["tutor@uni.test"],
       cc: [],
       subject: "Fwd: Sprechstunde",
+      body: "Zur Info.\n\n---------- Weitergeleitete Nachricht ----------\nDie Sprechstunde ist verschoben.",
       attachments: ["Folien.pdf"],
     },
   );
 
   expect(shownUnder("attachments").textContent).toContain("Folien.pdf");
+  expect(shownUnder("body").textContent).toContain(
+    "Die Sprechstunde ist verschoben.",
+  );
   expect(shownUnder("subject").textContent).toBe("Fwd: Sprechstunde");
+});
+
+test("a reply whose original can't be read now can't be sent, and says why", async () => {
+  const onDecide = vi.fn();
+  mailCard(
+    {
+      name: "email.reply",
+      label: "Auf Mail antworten",
+      headlineArgument: "body",
+    },
+    { messageId: "WyJJTkJPWCIsIjEiLDFd", replyAll: false, body: "Danke!" },
+    null,
+    onDecide,
+  );
+
+  const card = screen.getByRole("region", { name: "Freigabe nötig" });
+  within(card).getByText(/nunio kann die Originalmail gerade nicht lesen/);
+  expect(
+    within(card)
+      .getByRole("button", { name: "Senden" })
+      .hasAttribute("disabled"),
+  ).toBe(true);
+  await userEvent.click(within(card).getByRole("button", { name: "Ablehnen" }));
+  expect(onDecide).toHaveBeenCalledWith("deny");
 });
 
 test("a card for any other Integration has no lock line", () => {

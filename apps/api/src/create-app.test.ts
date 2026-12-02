@@ -17263,6 +17263,7 @@ describe("a Chat reading mail (#292)", () => {
         to: ["lenz@uni.test"],
         cc: ["tutor@uni.test"],
         subject: "Re: Sprechstunde",
+        body: null,
         attachments: [],
       });
     });

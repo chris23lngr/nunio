@@ -283,6 +283,7 @@ describe("email.reply", () => {
       to: [lenz!.address],
       cc: [],
       subject: "Re: Sprechstunde",
+      body: null,
       attachments: [],
     });
   });
@@ -335,11 +336,18 @@ describe("email.forward", () => {
       attachments: [{ filename: "Folien.pdf", content: slides }],
     });
 
-    const result = await write(sendingFrom(student), "email.forward", {
+    const args = {
       messageId: await idIn(student),
       to: [tutor!.address],
       note: "Zur Info.",
-    });
+    };
+    const preview = await previewEmail(
+      async () => sendingFrom(student),
+      "email.forward",
+      args,
+      { fakes: true, lookup },
+    );
+    const result = await write(sendingFrom(student), "email.forward", args);
 
     expect(result).toMatchObject({ status: "done" });
     const [delivered] = await mail.messages(tutor!, "INBOX");
@@ -348,5 +356,14 @@ describe("email.forward", () => {
     expect(delivered!.source).toContain(slides.toString("base64"));
     expect(delivered!.source).toContain("Zur Info.");
     expect(delivered!.source).toContain("Die Sprechstunde ist verschoben.");
+    // The card showed the whole body and the attachment that went out.
+    expect(preview).toMatchObject({
+      to: [tutor!.address],
+      subject: "Fwd: Sprechstunde",
+      attachments: ["Folien.pdf"],
+    });
+    expect(preview!.body).toMatch(
+      /^Zur Info\.\n\n---------- Weitergeleitete Nachricht ----------\n[\s\S]*Die Sprechstunde ist verschoben\./,
+    );
   });
 });
