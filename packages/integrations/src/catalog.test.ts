@@ -90,6 +90,33 @@ describe("the Integration catalog as migrated", () => {
       ["obligationId", "attachments", "subject", "body"].sort(),
     );
   });
+
+  it("seeds Notion hidden, signing in through CIMD at Notion's own issuer, with no tool classified yet", async () => {
+    expect(
+      await runtime.integration.findUnique({
+        where: { key: "notion" },
+        omit: { createdAt: true },
+      }),
+    ).toEqual({
+      key: "notion",
+      name: "Notion",
+      logo: "/integrations/notion.svg",
+      description:
+        "Seiten in deinem Notion durchsuchen und lesen, nach deiner Freigabe anlegen und bearbeiten",
+      dataNote: "Daten werden von Notion in den USA verarbeitet",
+      status: "hidden",
+      kind: "mcp",
+      mcpUrl: "https://mcp.notion.com/mcp",
+      transport: "http",
+      scopes: ["default"],
+      issuers: ["https://mcp.notion.com"],
+      registration: "cimd",
+      clientIdSecret: null,
+      clientSecretSecret: null,
+    });
+    // Its tools are pinned by a review migration from `integration-catalog observe`; until then none is offered.
+    expect(await catalog.tools("notion")).toEqual([]);
+  });
 });
 
 describe("the dev and test seed", () => {
